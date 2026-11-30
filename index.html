@@ -53,19 +53,30 @@
     <input id="width" type="range" min="0.5" max="8" step="0.1" value="1.6">
   </div>
   <div class="row">
-    <label for="minWidth">Hide lines thinner than <span id="minWidthVal"></span></label>
-    <input id="minWidth" type="range" min="0" max="5" step="0.05" value="0">
+    <label><span><input id="colorCode" type="checkbox" checked> Color-code grid lines</span></label>
   </div>
   <div class="row">
     <label><span><input id="widthByLight" type="checkbox"> Line width follows light (darker = thicker)</span></label>
   </div>
   <div class="row">
-    <label><span><input id="shading" type="checkbox" checked> Show 3D shading</span></label>
+    <label><span><input id="shading" type="checkbox" checked> Show 3D shading and color</span></label>
+  </div>
+  <div class="row">
+    <label for="outer">Outer outline <span id="outerVal"></span></label>
+    <input id="outer" type="range" min="0" max="8" step="0.1" value="3">
+  </div>
+  <div class="row">
+    <label for="inner">Inner lines (nearest) <span id="innerVal"></span></label>
+    <input id="inner" type="range" min="0" max="5" step="0.1" value="1.6">
+  </div>
+  <div class="row">
+    <label for="innerFar">Inner lines (farthest) <span id="innerFarVal"></span></label>
+    <input id="innerFar" type="range" min="0" max="5" step="0.1" value="0.5">
   </div>
   <div class="row">
     <label><span><input id="showTube" type="checkbox"> Show tube outlines</span></label>
   </div>
-  <div class="hint">Drag to rotate the model through the fixed tubes, scroll to zoom.</div>
+  <div class="hint">Drag to rotate the model through the fixed tubes, middle-drag to move it, scroll to zoom.</div>
 </div>
 
 <script type="module">
@@ -98,8 +109,11 @@ const uniforms = {
   uColor: { value: TUBES.map(t => new THREE.Color(t.color)) },
   uLineWidth: { value: 1.6 },
   uWidthByLight: { value: false },
-  uMinWidth: { value: 0 },
+  uFade: { value: TUBES.map(() => 0) },
+  uColorCode: { value: true },
   uShading: { value: true },
+  uPass: { value: 0 },
+  uPixelSize: { value: 0.001 },
   uBase: { value: new THREE.Color(0xf4efe6) },
   uShape: { value: 0 },
   uSphereR: { value: 0.65 },
@@ -110,8 +124,10 @@ const uniforms = {
 const CSG_GLSL = /* glsl */`
   uniform int uShape;
   uniform float uSphereR;
+  uniform float uPixelSize; // world size of one pixel at unit depth
   uniform bool uIsSphere;
-  varying vec3 vObj;
+  // Centroid sampling: edge pixels must test a point inside the triangle, not an extrapolated one.
+  centroid varying vec3 vObj;
 
   float sdSphere(vec3 p) { return length(p) - uSphereR; }
   float sdBox(vec3 p) {
@@ -123,7 +139,8 @@ const CSG_GLSL = /* glsl */`
   // overlap slightly instead of leaving a gap; the overlap sits behind the other surface.
   float csgCoverage(bool front) {
     float d = uIsSphere ? sdBox(vObj) : sdSphere(vObj); // distance to the other shape
-    float fw = max(fwidth(d), 1e-6);
+    // Capped at one pixel: on surfaces seen edge-on fwidth explodes and would keep stray scraps.
+    float fw = clamp(fwidth(d), 1e-6, uPixelSize * vViewZ);
     if (uShape < 2) return front ? 1.0 : 0.0;
     bool keepInside;
     if (uShape == 2) { keepInside = false; if (!front) return 0.0; }
@@ -144,7 +161,8 @@ const material = new THREE.ShaderMaterial({
     varying vec3 vPos;
     varying vec3 vNormal;
     varying vec3 vWorldNormal;
-    varying vec3 vObj;
+    centroid varying vec3 vObj;
+    varying float vViewZ;
     void main() {
       vObj = position;
       // Cuts live in world space, so rotating the cube moves it through them.
@@ -152,6 +170,7 @@ const material = new THREE.ShaderMaterial({
       vWorldNormal = mat3(modelMatrix) * normal;
       vNormal = normalize(normalMatrix * normal);
       gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      vViewZ = -(modelViewMatrix * vec4(position, 1.0)).z;
     }`,
   fragmentShader: /* glsl */`
     uniform vec3 uNormal[3];
@@ -160,8 +179,11 @@ const material = new THREE.ShaderMaterial({
     uniform vec3 uColor[3];
     uniform float uLineWidth;
     uniform bool uWidthByLight;
-    uniform float uMinWidth;
+    uniform float uFade[3];
+    uniform bool uColorCode;
     uniform bool uShading;
+    uniform int uPass;
+    varying float vViewZ;
     uniform vec3 uBase;
     ${CSG_GLSL}
     varying vec3 vPos;
@@ -186,18 +208,25 @@ const material = new THREE.ShaderMaterial({
 
     void main() {
       float coverage = csgCoverage(gl_FrontFacing);
-      if (coverage <= 0.0) discard;
+      // Both passes keep the same pixels, so every drawn pixel also gets its outline.
+      if (coverage < 0.5) discard;
+      if (uPass == 1) {
+        // Outline pass: surface direction and depth per pixel.
+        gl_FragColor = vec4((gl_FrontFacing ? 1.0 : -1.0) * normalize(vNormal), vViewZ);
+        return;
+      }
       float side = gl_FrontFacing ? 1.0 : -1.0;
       faceNormal = normalize(vWorldNormal);
       vec3 L = normalize(vec3(0.4, 0.8, 0.6));
       float light = max(dot(side * normalize(vNormal), L), 0.0);
       // Engraving style: the slider sets the width in the darkest areas, lit areas thin out.
       float width = uWidthByLight ? uLineWidth * mix(0.1, 1.0, 1.0 - light) : uLineWidth;
-      // Antialiased cutoff: where width varies across a surface, lines end cleanly at the threshold.
-      float keep = uMinWidth > 0.0 ? clamp((width - uMinWidth) / max(fwidth(width), 1e-4) + 0.5, 0.0, 1.0) : 1.0;
-      vec3 col = uBase;
+      vec3 col = uShading ? uBase : vec3(1.0);
       for (int i = 0; i < 3; i++) {
-        col = mix(col, uColor[i], keep * uOn[i] * cutLine(uNormal[i], uDensity[i], width));
+        // Taper: lines narrow to nothing between twice the fade width and the fade width.
+        float w = uFade[i] > 0.0 ? width * smoothstep(uFade[i], 2.0 * uFade[i], width) : width;
+        vec3 ink = uColorCode ? uColor[i] : vec3(0.1);
+        col = mix(col, ink, uOn[i] * cutLine(uNormal[i], uDensity[i], w));
       }
       float shade = uShading ? 0.75 + 0.25 * light : 1.0;
       gl_FragColor = vec4(col * shade, coverage);
@@ -221,28 +250,6 @@ const cube = new THREE.Mesh(cubeGeo, material);
 const sphere = new THREE.Mesh(new THREE.SphereGeometry(1, 128, 64), sphereMaterial);
 model.add(cube, sphere);
 
-// Cube edges, hidden where they fall outside the combined solid.
-const edgeMaterial = new THREE.ShaderMaterial({
-  uniforms: { uShape: uniforms.uShape, uSphereR: uniforms.uSphereR },
-  vertexShader: /* glsl */`
-    varying vec3 vObj;
-    void main() {
-      vObj = position;
-      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-    }`,
-  fragmentShader: /* glsl */`
-    uniform int uShape;
-    uniform float uSphereR;
-    varying vec3 vObj;
-    void main() {
-      bool inSphere = length(vObj) < uSphereR;
-      // Union and cube − sphere keep edges outside the sphere; the others keep those inside.
-      if (uShape >= 2 && inSphere == (uShape == 2 || uShape == 4)) discard;
-      gl_FragColor = vec4(0.067, 0.067, 0.067, 1.0);
-    }`,
-});
-const cubeEdges = new THREE.LineSegments(new THREE.EdgesGeometry(cubeGeo), edgeMaterial);
-model.add(cubeEdges);
 
 // Cylinder geometry runs along y; rotate it onto x so a direction of 0° is left to right.
 const tubeGeo = new THREE.CylinderGeometry(TUBE_RADIUS, TUBE_RADIUS, 2.4, 64, 1, true).rotateZ(Math.PI / 2);
@@ -254,6 +261,85 @@ const tubeOutlines = TUBES.map(t => {
   scene.add(g);
   return g;
 });
+
+// Outlines: the surface-direction/depth image is scanned around each pixel. A thick line goes
+// where the model meets the background, a thinner one where direction or depth jumps.
+const gBuffer = new THREE.WebGLRenderTarget(1, 1, {
+  type: THREE.HalfFloatType, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter,
+});
+const OUTLINE_RADIUS = 10; // device pixels; covers half the widest outline on a 2x display
+const outlineMaterial = new THREE.ShaderMaterial({
+  uniforms: {
+    uG: { value: gBuffer.texture },
+    uTexel: { value: new THREE.Vector2() },
+    uOuter: { value: 3 },
+    uInner: { value: 1.6 },
+    uInnerFar: { value: 0.5 },
+    uDepthRange: { value: new THREE.Vector2(2.7, 4.5) },
+  },
+  transparent: true, depthTest: false, depthWrite: false,
+  vertexShader: /* glsl */`
+    varying vec2 vUv;
+    void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`,
+  fragmentShader: /* glsl */`
+    uniform sampler2D uG;
+    uniform vec2 uTexel;
+    uniform float uOuter, uInner, uInnerFar;
+    uniform vec2 uDepthRange; // nearest and farthest depth of the model
+
+    // Inner line weight thins linearly with depth, from the nearest point to the farthest.
+    float innerWidth(float z) {
+      return mix(uInner, uInnerFar, clamp((z - uDepthRange.x) / (uDepthRange.y - uDepthRange.x), 0.0, 1.0));
+    }
+    varying vec2 vUv;
+    const int R = ${OUTLINE_RADIUS};
+
+    void main() {
+      vec4 c = texture2D(uG, vUv);
+      bool inP = c.w > 0.0;
+      int r = int(ceil(max(uOuter, max(uInner, uInnerFar)) * 0.5 + 1.0));
+      float outerD = 1e9, innerA = 0.0;
+      for (int y = -R; y <= R; y++) {
+        if (abs(y) > r) continue;
+        for (int x = -R; x <= R; x++) {
+          if (abs(x) > r || (x == 0 && y == 0)) continue;
+          float d = length(vec2(x, y));
+          vec4 q = texture2D(uG, vUv + vec2(x, y) * uTexel);
+          bool inQ = q.w > 0.0;
+          if (inQ != inP) {
+            outerD = min(outerD, d);
+          } else if (inP) {
+            // Depth tolerance grows with distance and with depth (pixels cover more ground further away).
+            float tol = (0.01 + 0.03 * d) * c.w / 3.6;
+            if (dot(c.xyz, q.xyz) < 0.9 || abs(c.w - q.w) > tol) {
+              // Weight follows the nearer surface at the edge, which is the one drawing it.
+              innerA = max(innerA, clamp(innerWidth(min(c.w, q.w)) * 0.5 + 1.0 - d, 0.0, 1.0));
+            }
+          }
+        }
+      }
+      // Distances are to neighbouring pixel centres; the edge itself lies half a pixel nearer.
+      float a = max(clamp(uOuter * 0.5 + 1.0 - outerD, 0.0, 1.0), innerA);
+      gl_FragColor = vec4(vec3(0.067), a);
+    }`,
+});
+const outlineScene = new THREE.Scene();
+const outlineQuad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), outlineMaterial);
+outlineQuad.frustumCulled = false;
+outlineScene.add(outlineQuad);
+const outlineCamera = new THREE.Camera();
+
+function resizeTargets() {
+  const size = renderer.getDrawingBufferSize(new THREE.Vector2());
+  gBuffer.setSize(size.x, size.y);
+  outlineMaterial.uniforms.uTexel.value.set(1 / size.x, 1 / size.y);
+  uniforms.uPixelSize.value = 2 * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) / size.y;
+}
+resizeTargets();
+
+// Render only when something changed; the outline scan is too costly to repeat every frame.
+let dirty = true;
+const invalidate = () => { dirty = true; };
 
 const slider = (key, label, min, max, step, value) => `
   <div class="row">
@@ -267,7 +353,8 @@ const sets = TUBES.map(t => {
   fs.innerHTML = `
     <legend><label><input data-key="on" type="checkbox" checked> ${t.name}</label></legend>
     ${slider('direction', 'Tube direction', 0, 360, 1, t.direction)}
-    ${slider('density', 'Density', 1, 40, 0.5, t.density)}
+    ${slider('density', 'Density', 1, 100, 0.5, t.density)}
+    ${slider('fade', 'Taper out below', 0, 5, 0.05, 0)}
     ${slider('angle', 'Angle to tube', 0, 360, 1, t.angle)}`;
   document.getElementById('tubes').appendChild(fs);
   return fs;
@@ -290,7 +377,7 @@ function update() {
     sphere.geometry.dispose();
     sphere.geometry = new THREE.SphereGeometry(r, 128, 64);
   }
-  cube.visible = cubeEdges.visible = shape !== 1;
+  cube.visible = shape !== 1;
   sphere.visible = shape !== 0;
   document.getElementById('radiusRow').classList.toggle('off', shape === 0);
   document.getElementById('radiusVal').textContent = r.toFixed(2);
@@ -304,6 +391,9 @@ function update() {
     // Tube axis lies in the screen plane; the cut tilts from square-on toward the viewer.
     uniforms.uNormal.value[i].set(Math.cos(angle) * Math.cos(dir), Math.cos(angle) * Math.sin(dir), Math.sin(angle));
     uniforms.uDensity.value[i] = +get('density').value;
+    const fade = +get('fade').value;
+    uniforms.uFade.value[i] = fade;
+    fs.querySelector('[data-val="fade"]').textContent = fade ? `${fade.toFixed(2)} px` : 'off';
     uniforms.uOn.value[i] = on ? 1 : 0;
 
     tubeOutlines[i].rotation.z = dir;
@@ -315,10 +405,19 @@ function update() {
   });
   uniforms.uLineWidth.value = +width.value;
   uniforms.uWidthByLight.value = document.getElementById('widthByLight').checked;
-  const minWidth = +document.getElementById('minWidth').value;
-  uniforms.uMinWidth.value = minWidth;
-  document.getElementById('minWidthVal').textContent = minWidth ? `${minWidth.toFixed(2)} px` : 'off';
+  uniforms.uColorCode.value = document.getElementById('colorCode').checked;
   uniforms.uShading.value = document.getElementById('shading').checked;
+  const px = renderer.getPixelRatio();
+  const outer = +document.getElementById('outer').value;
+  const inner = +document.getElementById('inner').value;
+  outlineMaterial.uniforms.uOuter.value = outer * px;
+  outlineMaterial.uniforms.uInner.value = inner * px;
+  document.getElementById('outerVal').textContent = outer ? `${outer.toFixed(1)} px` : 'off';
+  document.getElementById('innerVal').textContent = inner ? `${inner.toFixed(1)} px` : 'off';
+  const innerFar = +document.getElementById('innerFar').value;
+  outlineMaterial.uniforms.uInnerFar.value = innerFar * px;
+  document.getElementById('innerFarVal').textContent = innerFar ? `${innerFar.toFixed(1)} px` : 'off';
+  invalidate();
   document.getElementById('widthVal').textContent = `${(+width.value).toFixed(1)} px`;
 }
 document.getElementById('panel').addEventListener('input', update);
@@ -335,30 +434,76 @@ const ROT_SPEED = 0.008;
 const qDelta = new THREE.Quaternion();
 let last = null;
 renderer.domElement.style.cursor = 'grab';
+// Middle button pans the model across the screen instead.
 renderer.domElement.addEventListener('pointerdown', e => {
-  last = { x: e.clientX, y: e.clientY };
+  if (e.button !== 0 && e.button !== 1) return;
+  e.preventDefault(); // stops the browser's middle-click autoscroll
+  last = { x: e.clientX, y: e.clientY, pan: e.button === 1 };
   renderer.domElement.setPointerCapture(e.pointerId);
 });
 renderer.domElement.addEventListener('pointermove', e => {
   if (!last) return;
-  const axis = new THREE.Vector3(e.clientY - last.y, e.clientX - last.x, 0);
-  last = { x: e.clientX, y: e.clientY };
-  const len = axis.length();
-  if (len) model.quaternion.premultiply(qDelta.setFromAxisAngle(axis.divideScalar(len), len * ROT_SPEED));
+  const dx = e.clientX - last.x, dy = e.clientY - last.y;
+  last.x = e.clientX;
+  last.y = e.clientY;
+  if (last.pan) {
+    // World units per screen pixel at the model's depth, so the model tracks the cursor.
+    const perPx = 2 * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) * camera.position.z / innerHeight;
+    model.position.x += dx * perPx;
+    model.position.y -= dy * perPx;
+  } else {
+    const axis = new THREE.Vector3(dy, dx, 0);
+    const len = axis.length();
+    if (len) model.quaternion.premultiply(qDelta.setFromAxisAngle(axis.divideScalar(len), len * ROT_SPEED));
+  }
+  invalidate();
 });
+renderer.domElement.addEventListener('mousedown', e => { if (e.button === 1) e.preventDefault(); });
 addEventListener('pointerup', () => { last = null; });
 renderer.domElement.addEventListener('wheel', e => {
   e.preventDefault();
   camera.position.z = THREE.MathUtils.clamp(camera.position.z * Math.exp(e.deltaY * 0.001), 1.6, 12);
+  invalidate();
 }, { passive: false });
 
 addEventListener('resize', () => {
   camera.aspect = innerWidth / innerHeight;
   camera.updateProjectionMatrix();
   renderer.setSize(innerWidth, innerHeight);
+  resizeTargets();
+  invalidate();
 });
 
-renderer.setAnimationLoop(() => renderer.render(scene, camera));
+// Radius of a sphere around the origin that encloses the visible model.
+function modelRadius() {
+  const shape = uniforms.uShape.value, r = uniforms.uSphereR.value, cubeR = Math.sqrt(3) / 2;
+  return [cubeR, r, Math.max(cubeR, r), Math.min(cubeR, r), cubeR, r][shape];
+}
+
+function render() {
+  const z = camera.position.z, modelR = modelRadius();
+  outlineMaterial.uniforms.uDepthRange.value.set(z - modelR, z + modelR);
+  uniforms.uPass.value = 1;
+  renderer.setRenderTarget(gBuffer);
+  renderer.setClearColor(0x000000, 0);
+  renderer.clear();
+  renderer.render(scene, camera);
+
+  uniforms.uPass.value = 0;
+  renderer.setRenderTarget(null);
+  renderer.setClearColor(0xfafafa, 1);
+  renderer.render(scene, camera);
+
+  renderer.autoClear = false;
+  renderer.render(outlineScene, outlineCamera);
+  renderer.autoClear = true;
+}
+
+renderer.setAnimationLoop(() => {
+  if (!dirty) return;
+  dirty = false;
+  render();
+});
 </script>
 </body>
 </html>
