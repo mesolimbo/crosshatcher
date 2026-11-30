@@ -55,7 +55,7 @@
   <div class="hint" id="optimizeInfo"></div>
   <div class="row">
     <label for="width">Line width <span id="widthVal"></span></label>
-    <input id="width" type="range" min="0.5" max="8" step="0.1" value="1.6">
+    <input id="width" type="range" min="0.5" max="24" step="0.1" value="1.6">
   </div>
   <div class="row">
     <label><span><input id="colorCode" type="checkbox" checked> Color-code grid lines</span></label>
@@ -63,6 +63,10 @@
   <div class="row">
     <label for="black">Threshold to black <span id="blackVal"></span></label>
     <input id="black" type="range" min="0.05" max="1" step="0.01" value="1">
+  </div>
+  <div class="row">
+    <label for="noise">Noise <span id="noiseVal"></span></label>
+    <input id="noise" type="range" min="0" max="1" step="0.01" value="0">
   </div>
   <div class="row">
     <label><span><input id="widthByLight" type="checkbox"> Line width follows light (darker = thicker)</span></label>
@@ -119,6 +123,7 @@ const uniforms = {
   uFade: { value: TUBES.map(() => 0) },
   uColorCode: { value: true },
   uBlack: { value: 1 },
+  uNoise: { value: 0 },
   uShading: { value: true },
   uPass: { value: 0 },
   uPixelSize: { value: 0.001 },
@@ -188,6 +193,7 @@ const material = new THREE.ShaderMaterial({
     uniform bool uWidthByLight;
     uniform float uFade[3];
     uniform bool uColorCode;
+    uniform float uNoise; // 0..1 hand-drawn irregularity
     uniform float uBlack; // ink coverage above which the surface fills solid black; 1 = off
     uniform bool uShading;
     uniform int uPass;
@@ -200,18 +206,44 @@ const material = new THREE.ShaderMaterial({
     // Screen position in world units at the model's centre, so grids zoom with the model.
     vec2 screenPos() { return vClip.xy / vClip.w * uScreenScale; }
 
-    // tone: this grid's average ink coverage here (width × lines per pixel).
-    float gridLine(vec2 n, float density, float width, out float tone) {
+    // Value noise in [0,1] for hand-drawn irregularity.
+    float hash(vec3 p) { return fract(sin(dot(p, vec3(127.1, 311.7, 74.7))) * 43758.5453); }
+    float vnoise(vec3 p) {
+      vec3 i = floor(p), f = fract(p);
+      f = f * f * (3.0 - 2.0 * f);
+      return mix(mix(mix(hash(i), hash(i + vec3(1, 0, 0)), f.x),
+                     mix(hash(i + vec3(0, 1, 0)), hash(i + vec3(1, 1, 0)), f.x), f.y),
+                 mix(mix(hash(i + vec3(0, 0, 1)), hash(i + vec3(1, 0, 1)), f.x),
+                     mix(hash(i + vec3(0, 1, 1)), hash(i + vec3(1, 1, 1)), f.x), f.y), f.z);
+    }
+
+    // tone: this grid's average ink coverage here (width × lines per pixel), using the average taper.
+    float gridLine(vec2 n, float density, float width, float fade, float gi, out float tone) {
       vec2 s = screenPos();
       float f = density * dot(s, n);
       // Lines per pixel; length() keeps diagonal lines as thin as straight ones.
       float fw = density * length(vec2(dot(dFdx(s), n), dot(dFdy(s), n)));
-      float d = abs(fract(f + 0.5) - 0.5) / max(fw, 1e-5);
+      float idx = floor(f + 0.5); // which line this pixel belongs to
+      // Noise: the layer wobbles by up to ~1/8 of the spacing; each line is lightened by a random amount.
+      // The taper only ever moves toward the shadow, so noise never adds ink.
+      float wobble = 0.0, lighten = 0.0;
+      if (uNoise > 0.0) {
+        float along = density * dot(s, vec2(-n.y, n.x));
+        // Noise depends only on position along the lines, so every line in this layer bends identically.
+        wobble = (vnoise(vec3(along * 0.35, 0.0, gi * 3.1)) * 2.0 - 1.0) * 0.12 * uNoise;
+        lighten = uNoise * hash(vec3(idx, gi, 1.7)); // per-line, 0..noise
+      }
+      // Taper: lines narrow to nothing between twice the fade width and the fade width. Noise moves
+      // each line's taper toward the shadow by up to 3% of the light range (width spans 0.9 of it).
+      float shift = lighten * 0.03 * 0.9 * uLineWidth;
+      float w = fade > 0.0 ? width * smoothstep(fade + shift, 2.0 * fade + shift, width) : width;
+      float wAvg = fade > 0.0 ? width * smoothstep(fade, 2.0 * fade, width) : width;
+      float d = abs(f + wobble - idx) / max(fw, 1e-5);
       // Exact pixel coverage of the line, so sub-pixel widths still read as proportionally lighter.
-      float hw = 0.5 * width;
+      float hw = 0.5 * w;
       float line = clamp(min(hw, d + 0.5) - max(-hw, d - 0.5), 0.0, 1.0);
       // As lines near pixel spacing, blend to their average coverage instead of aliasing into moire.
-      tone = min(width * fw, 1.0);
+      tone = min(wAvg * fw, 1.0);
       return mix(line, tone, smoothstep(0.12, 0.3, fw));
     }
 
@@ -232,15 +264,15 @@ const material = new THREE.ShaderMaterial({
       vec3 col = uShading ? uBase : vec3(1.0);
       float bare = 1.0; // fraction of the surface no grid's ink covers
       for (int i = 0; i < 3; i++) {
-        // Taper: lines narrow to nothing between twice the fade width and the fade width.
-        float w = uFade[i] > 0.0 ? width * smoothstep(uFade[i], 2.0 * uFade[i], width) : width;
-        vec3 ink = uColorCode ? uColor[i] : vec3(0.1);
+        vec3 ink = uColorCode ? uColor[i] : vec3(0.067); // same ink as the black fill and outlines
         float tone;
-        col = mix(col, ink, uOn[i] * gridLine(uDir[i], uDensity[i], w, tone));
+        col = mix(col, ink, uOn[i] * gridLine(uDir[i], uDensity[i], width, uFade[i], float(i), tone));
         bare *= 1.0 - uOn[i] * tone;
       }
-      // Where the grids together are darker than the threshold, fill in solid (short soft ramp).
-      if (uBlack < 1.0) col = mix(col, vec3(0.067), smoothstep(uBlack - 0.03, uBlack + 0.03, 1.0 - bare));
+      // Where the grids together are darker than the threshold, fill solid black. The edge is
+      // antialiased over one pixel, however slowly the tone changes, so there is no grey band.
+      float dark = 1.0 - bare;
+      if (uBlack < 1.0) col = mix(col, vec3(0.067), clamp((dark - uBlack) / max(fwidth(dark), 1e-5) + 0.5, 0.0, 1.0));
       float shade = uShading ? 0.75 + 0.25 * light : 1.0;
       gl_FragColor = vec4(col * shade, coverage);
     }`,
@@ -306,11 +338,12 @@ const BUNNY_VERTS = 35947, BUNNY_TRIS = 69451;
 const gBuffer = new THREE.WebGLRenderTarget(1, 1, {
   type: THREE.HalfFloatType, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter,
 });
-const OUTLINE_RADIUS = 10; // device pixels; covers half the widest outline on a 2x display
+const OUTLINE_RADIUS = 32; // device pixels; cap on the scan radius, enough for zoomed-in outlines
 const outlineMaterial = new THREE.ShaderMaterial({
   uniforms: {
     uG: { value: gBuffer.texture },
     uTexel: { value: new THREE.Vector2() },
+    uZoom: { value: 1 },
     uOuter: { value: 3 },
     uInner: { value: 1.6 },
     uInnerFar: { value: 0.5 },
@@ -324,6 +357,7 @@ const outlineMaterial = new THREE.ShaderMaterial({
     uniform sampler2D uG;
     uniform vec2 uTexel;
     uniform float uOuter, uInner, uInnerFar;
+    uniform float uZoom;
     uniform vec2 uDepthRange; // nearest and farthest depth of the model
 
     // Inner line weight thins linearly with depth, from the nearest point to the farthest.
@@ -331,17 +365,15 @@ const outlineMaterial = new THREE.ShaderMaterial({
       return mix(uInner, uInnerFar, clamp((z - uDepthRange.x) / (uDepthRange.y - uDepthRange.x), 0.0, 1.0));
     }
     varying vec2 vUv;
-    const int R = ${OUTLINE_RADIUS};
 
     void main() {
       vec4 c = texture2D(uG, vUv);
       bool inP = c.w > 0.0;
-      int r = int(ceil(max(uOuter, max(uInner, uInnerFar)) * 0.5 + 1.0));
+      int r = min(int(ceil(max(uOuter, max(uInner, uInnerFar)) * 0.5 + 1.0)), ${OUTLINE_RADIUS});
       float outerD = 1e9, innerA = 0.0;
-      for (int y = -R; y <= R; y++) {
-        if (abs(y) > r) continue;
-        for (int x = -R; x <= R; x++) {
-          if (abs(x) > r || (x == 0 && y == 0)) continue;
+      for (int y = -r; y <= r; y++) {
+        for (int x = -r; x <= r; x++) {
+          if (x == 0 && y == 0) continue;
           float d = length(vec2(x, y));
           vec4 q = texture2D(uG, vUv + vec2(x, y) * uTexel);
           bool inQ = q.w > 0.0;
@@ -349,7 +381,7 @@ const outlineMaterial = new THREE.ShaderMaterial({
             outerD = min(outerD, d);
           } else if (inP) {
             // Depth tolerance grows with distance and with depth (pixels cover more ground further away).
-            float tol = (0.01 + 0.03 * d) * c.w / 3.6;
+            float tol = (0.01 + 0.03 * d) * c.w / (3.6 * uZoom);
             if (dot(c.xyz, q.xyz) < 0.9 || abs(c.w - q.w) > tol) {
               // Weight follows the nearer surface at the edge, which is the one drawing it.
               innerA = max(innerA, clamp(innerWidth(min(c.w, q.w)) * 0.5 + 1.0 - d, 0.0, 1.0));
@@ -372,7 +404,7 @@ function resizeTargets() {
   const size = renderer.getDrawingBufferSize(new THREE.Vector2());
   gBuffer.setSize(size.x, size.y);
   outlineMaterial.uniforms.uTexel.value.set(1 / size.x, 1 / size.y);
-  uniforms.uPixelSize.value = 2 * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) / size.y;
+  uniforms.uPixelSize.value = 2 * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) / size.y / camera.zoom;
 }
 resizeTargets();
 
@@ -431,7 +463,7 @@ function update() {
     uniforms.uDir.value[i].set(Math.cos(dir), Math.sin(dir));
     uniforms.uDensity.value[i] = +get('density').value;
     const fade = +get('fade').value;
-    uniforms.uFade.value[i] = fade;
+    uniforms.uFade.value[i] = fade * camera.zoom;
     fs.querySelector('[data-val="fade"]').textContent = fade ? `${fade.toFixed(2)} px` : 'off';
     uniforms.uOn.value[i] = on ? 1 : 0;
 
@@ -439,21 +471,26 @@ function update() {
     fs.querySelector('[data-val="direction"]').textContent = `${get('direction').value}°`;
     fs.querySelector('[data-val="density"]').textContent = `${get('density').value} / unit`;
   });
-  uniforms.uLineWidth.value = +width.value;
+  // Pixel-sized settings scale with zoom, so zooming acts like moving the paper closer.
+  uniforms.uLineWidth.value = +width.value * camera.zoom;
   uniforms.uWidthByLight.value = document.getElementById('widthByLight').checked;
   uniforms.uColorCode.value = document.getElementById('colorCode').checked;
+  const noise = +document.getElementById('noise').value;
+  uniforms.uNoise.value = noise;
+  document.getElementById('noiseVal').textContent = noise ? `${Math.round(noise * 100)}%` : 'off';
   blackSetting = +document.getElementById('black').value;
   document.getElementById('blackVal').textContent = blackSetting < 1 ? `${Math.round(blackSetting * 100)}% of darkest` : 'off';
   uniforms.uShading.value = document.getElementById('shading').checked;
   const px = renderer.getPixelRatio();
   const outer = +document.getElementById('outer').value;
   const inner = +document.getElementById('inner').value;
-  outlineMaterial.uniforms.uOuter.value = outer * px;
-  outlineMaterial.uniforms.uInner.value = inner * px;
+  outlineMaterial.uniforms.uOuter.value = outer * px * camera.zoom;
+  outlineMaterial.uniforms.uInner.value = inner * px * camera.zoom;
   document.getElementById('outerVal').textContent = outer ? `${outer.toFixed(1)} px` : 'off';
   document.getElementById('innerVal').textContent = inner ? `${inner.toFixed(1)} px` : 'off';
   const innerFar = +document.getElementById('innerFar').value;
-  outlineMaterial.uniforms.uInnerFar.value = innerFar * px;
+  outlineMaterial.uniforms.uInnerFar.value = innerFar * px * camera.zoom;
+  outlineMaterial.uniforms.uZoom.value = camera.zoom;
   document.getElementById('innerFarVal').textContent = innerFar ? `${innerFar.toFixed(1)} px` : 'off';
   invalidate();
   document.getElementById('widthVal').textContent = `${(+width.value).toFixed(1)} px`;
@@ -550,7 +587,7 @@ renderer.domElement.addEventListener('pointermove', e => {
   last.y = e.clientY;
   if (last.pan) {
     // World units per screen pixel at the model's depth, so the model tracks the cursor.
-    const perPx = 2 * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) * camera.position.z / innerHeight;
+    const perPx = 2 * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) * camera.position.z / innerHeight / camera.zoom;
     model.position.x += dx * perPx;
     model.position.y -= dy * perPx;
   } else {
@@ -564,8 +601,12 @@ renderer.domElement.addEventListener('mousedown', e => { if (e.button === 1) e.p
 addEventListener('pointerup', () => { last = null; });
 renderer.domElement.addEventListener('wheel', e => {
   e.preventDefault();
-  camera.position.z = THREE.MathUtils.clamp(camera.position.z * Math.exp(e.deltaY * 0.001), 1.6, 12);
-  invalidate();
+  // Magnify the image rather than move the camera, so perspective and line weights relative to
+  // the model stay the same.
+  camera.zoom = THREE.MathUtils.clamp(camera.zoom * Math.exp(-e.deltaY * 0.001), 0.3, 4);
+  camera.updateProjectionMatrix();
+  resizeTargets();
+  update();
 }, { passive: false });
 
 addEventListener('resize', () => {
@@ -585,7 +626,7 @@ function modelRadius() {
 // Darkest tone the grids can reach: every enabled grid at full width on a surface facing the
 // viewer at the model's depth (where line width follows light, that is full shadow).
 function darkestTone() {
-  const pxPerUnit = gBuffer.height / (2 * Math.tan(rad(camera.fov / 2)) * camera.position.z);
+  const pxPerUnit = gBuffer.height * camera.zoom / (2 * Math.tan(rad(camera.fov / 2)) * camera.position.z);
   let bare = 1;
   uniforms.uDensity.value.forEach((d, i) => {
     bare *= 1 - uniforms.uOn.value[i] * Math.min(uniforms.uLineWidth.value * d / pxPerUnit, 1);
@@ -597,7 +638,7 @@ function render() {
   uniforms.uBlack.value = blackSetting < 1 ? blackSetting * darkestTone() : 1;
   const z = camera.position.z, modelR = modelRadius();
   outlineMaterial.uniforms.uDepthRange.value.set(z - modelR, z + modelR);
-  const halfH = Math.tan(rad(camera.fov / 2)) * camera.position.z;
+  const halfH = Math.tan(rad(camera.fov / 2)) * camera.position.z / camera.zoom;
   uniforms.uScreenScale.value.set(halfH * camera.aspect, halfH);
   uniforms.uPass.value = 1;
   renderer.setRenderTarget(gBuffer);
