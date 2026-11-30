@@ -61,6 +61,10 @@
     <label><span><input id="colorCode" type="checkbox" checked> Color-code grid lines</span></label>
   </div>
   <div class="row">
+    <label for="black">Threshold to black <span id="blackVal"></span></label>
+    <input id="black" type="range" min="0.05" max="1" step="0.01" value="1">
+  </div>
+  <div class="row">
     <label><span><input id="widthByLight" type="checkbox"> Line width follows light (darker = thicker)</span></label>
   </div>
   <div class="row">
@@ -114,6 +118,7 @@ const uniforms = {
   uWidthByLight: { value: false },
   uFade: { value: TUBES.map(() => 0) },
   uColorCode: { value: true },
+  uBlack: { value: 1 },
   uShading: { value: true },
   uPass: { value: 0 },
   uPixelSize: { value: 0.001 },
@@ -183,6 +188,7 @@ const material = new THREE.ShaderMaterial({
     uniform bool uWidthByLight;
     uniform float uFade[3];
     uniform bool uColorCode;
+    uniform float uBlack; // ink coverage above which the surface fills solid black; 1 = off
     uniform bool uShading;
     uniform int uPass;
     varying float vViewZ;
@@ -194,7 +200,8 @@ const material = new THREE.ShaderMaterial({
     // Screen position in world units at the model's centre, so grids zoom with the model.
     vec2 screenPos() { return vClip.xy / vClip.w * uScreenScale; }
 
-    float gridLine(vec2 n, float density, float width) {
+    // tone: this grid's average ink coverage here (width × lines per pixel).
+    float gridLine(vec2 n, float density, float width, out float tone) {
       vec2 s = screenPos();
       float f = density * dot(s, n);
       // Lines per pixel; length() keeps diagonal lines as thin as straight ones.
@@ -204,7 +211,8 @@ const material = new THREE.ShaderMaterial({
       float hw = 0.5 * width;
       float line = clamp(min(hw, d + 0.5) - max(-hw, d - 0.5), 0.0, 1.0);
       // As lines near pixel spacing, blend to their average coverage instead of aliasing into moire.
-      return mix(line, min(width * fw, 1.0), smoothstep(0.12, 0.3, fw));
+      tone = min(width * fw, 1.0);
+      return mix(line, tone, smoothstep(0.12, 0.3, fw));
     }
 
     void main() {
@@ -222,12 +230,17 @@ const material = new THREE.ShaderMaterial({
       // Engraving style: the slider sets the width in the darkest areas, lit areas thin out.
       float width = uWidthByLight ? uLineWidth * mix(0.1, 1.0, 1.0 - light) : uLineWidth;
       vec3 col = uShading ? uBase : vec3(1.0);
+      float bare = 1.0; // fraction of the surface no grid's ink covers
       for (int i = 0; i < 3; i++) {
         // Taper: lines narrow to nothing between twice the fade width and the fade width.
         float w = uFade[i] > 0.0 ? width * smoothstep(uFade[i], 2.0 * uFade[i], width) : width;
         vec3 ink = uColorCode ? uColor[i] : vec3(0.1);
-        col = mix(col, ink, uOn[i] * gridLine(uDir[i], uDensity[i], w));
+        float tone;
+        col = mix(col, ink, uOn[i] * gridLine(uDir[i], uDensity[i], w, tone));
+        bare *= 1.0 - uOn[i] * tone;
       }
+      // Where the grids together are darker than the threshold, fill in solid (short soft ramp).
+      if (uBlack < 1.0) col = mix(col, vec3(0.067), smoothstep(uBlack - 0.03, uBlack + 0.03, 1.0 - bare));
       float shade = uShading ? 0.75 + 0.25 * light : 1.0;
       gl_FragColor = vec4(col * shade, coverage);
     }`,
@@ -391,6 +404,8 @@ const rad = THREE.MathUtils.degToRad;
 const shapeSel = document.getElementById('shape');
 const radius = document.getElementById('radius');
 
+let blackSetting = 1; // fraction of the darkest tone the current settings can reach
+
 function update() {
   const shape = +shapeSel.value;
   const r = +radius.value;
@@ -427,6 +442,8 @@ function update() {
   uniforms.uLineWidth.value = +width.value;
   uniforms.uWidthByLight.value = document.getElementById('widthByLight').checked;
   uniforms.uColorCode.value = document.getElementById('colorCode').checked;
+  blackSetting = +document.getElementById('black').value;
+  document.getElementById('blackVal').textContent = blackSetting < 1 ? `${Math.round(blackSetting * 100)}% of darkest` : 'off';
   uniforms.uShading.value = document.getElementById('shading').checked;
   const px = renderer.getPixelRatio();
   const outer = +document.getElementById('outer').value;
@@ -565,7 +582,19 @@ function modelRadius() {
   return [cubeR, r, Math.max(cubeR, r), Math.min(cubeR, r), cubeR, r, BUNNY_RADIUS][shape];
 }
 
+// Darkest tone the grids can reach: every enabled grid at full width on a surface facing the
+// viewer at the model's depth (where line width follows light, that is full shadow).
+function darkestTone() {
+  const pxPerUnit = gBuffer.height / (2 * Math.tan(rad(camera.fov / 2)) * camera.position.z);
+  let bare = 1;
+  uniforms.uDensity.value.forEach((d, i) => {
+    bare *= 1 - uniforms.uOn.value[i] * Math.min(uniforms.uLineWidth.value * d / pxPerUnit, 1);
+  });
+  return 1 - bare;
+}
+
 function render() {
+  uniforms.uBlack.value = blackSetting < 1 ? blackSetting * darkestTone() : 1;
   const z = camera.position.z, modelR = modelRadius();
   outlineMaterial.uniforms.uDepthRange.value.set(z - modelR, z + modelR);
   const halfH = Math.tan(rad(camera.fov / 2)) * camera.position.z;
