@@ -1,0 +1,364 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Shrinkwrap: sliced cube</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html, body { margin: 0; height: 100%; background: #fafafa; font: 13px system-ui, sans-serif; color: #222; overflow: hidden; }
+  #panel {
+    position: absolute; top: 12px; left: 12px; width: 260px; max-height: calc(100% - 24px); overflow-y: auto;
+    padding: 12px 14px; box-sizing: border-box;
+    background: rgba(255,255,255,.92); border: 1px solid #ddd; border-radius: 8px;
+    box-shadow: 0 2px 8px rgba(0,0,0,.06);
+  }
+  #panel h1 { font-size: 14px; margin: 0 0 8px; }
+  fieldset { border: 1px solid #e3e3e3; border-left: 4px solid var(--c); border-radius: 6px; margin: 0 0 10px; padding: 6px 10px 8px; }
+  legend { padding: 0 4px; font-weight: 600; }
+  fieldset.off .row { opacity: .4; pointer-events: none; }
+  .row { margin: 6px 0; }
+  .row label { display: flex; justify-content: space-between; margin-bottom: 2px; }
+  .row input[type=range], .row select { width: 100%; }
+  .row.off { opacity: .4; pointer-events: none; }
+  .hint { color: #777; font-size: 12px; margin-top: 8px; }
+</style>
+<script type="importmap">
+{ "imports": { "three": "https://unpkg.com/three@0.170.0/build/three.module.js" } }
+</script>
+</head>
+<body>
+<div id="panel">
+  <h1>Sliced model</h1>
+  <fieldset style="--c:#444">
+    <legend>Shape</legend>
+    <div class="row">
+      <select id="shape">
+        <option value="0">Cube</option>
+        <option value="1">Sphere</option>
+        <option value="2">Cube ∪ sphere (union)</option>
+        <option value="3">Cube ∩ sphere (intersection)</option>
+        <option value="4">Cube − sphere</option>
+        <option value="5">Sphere − cube</option>
+      </select>
+    </div>
+    <div class="row" id="radiusRow">
+      <label for="radius">Sphere radius <span id="radiusVal"></span></label>
+      <input id="radius" type="range" min="0.3" max="0.9" step="0.01" value="0.65">
+    </div>
+  </fieldset>
+  <div id="tubes"></div>
+  <div class="row"><button id="spread" type="button">Spread directions evenly</button></div>
+  <div class="row">
+    <label for="width">Line width <span id="widthVal"></span></label>
+    <input id="width" type="range" min="0.5" max="8" step="0.1" value="1.6">
+  </div>
+  <div class="row">
+    <label for="minWidth">Hide lines thinner than <span id="minWidthVal"></span></label>
+    <input id="minWidth" type="range" min="0" max="5" step="0.05" value="0">
+  </div>
+  <div class="row">
+    <label><span><input id="widthByLight" type="checkbox"> Line width follows light (darker = thicker)</span></label>
+  </div>
+  <div class="row">
+    <label><span><input id="shading" type="checkbox" checked> Show 3D shading</span></label>
+  </div>
+  <div class="row">
+    <label><span><input id="showTube" type="checkbox"> Show tube outlines</span></label>
+  </div>
+  <div class="hint">Drag to rotate the model through the fixed tubes, scroll to zoom.</div>
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+
+const TUBE_RADIUS = 0.9; // fits the unit cube (half body diagonal ~0.866) and the largest sphere in any orientation
+const TUBES = [
+  // Uneven spacing and unrelated densities keep the three line families from forming beat patterns.
+  { name: 'Tube A', color: '#d62828', direction: 135, density: 40,   angle: 0 },
+  { name: 'Tube B', color: '#1f6fd1', direction: 204, density: 34,   angle: 0 },
+  { name: 'Tube C', color: '#2a9d3f', direction: 253, density: 32.5, angle: 0 },
+];
+
+// Opaque drawing buffer: edge-coverage alpha must not make the canvas see-through.
+const canvas = document.createElement('canvas');
+const renderer = new THREE.WebGLRenderer({ canvas, context: canvas.getContext('webgl2', { alpha: false, antialias: true }) });
+renderer.setPixelRatio(devicePixelRatio);
+renderer.setSize(innerWidth, innerHeight);
+renderer.setClearColor(0xfafafa);
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(40, innerWidth / innerHeight, 0.1, 100);
+camera.position.set(0, 0, 3.6); // fixed: the tubes and their cuts are locked to the screen
+
+const uniforms = {
+  uNormal: { value: TUBES.map(() => new THREE.Vector3(1, 0, 0)) },
+  uDensity: { value: TUBES.map(t => t.density) },
+  uOn: { value: TUBES.map(() => 1) },
+  uColor: { value: TUBES.map(t => new THREE.Color(t.color)) },
+  uLineWidth: { value: 1.6 },
+  uWidthByLight: { value: false },
+  uMinWidth: { value: 0 },
+  uShading: { value: true },
+  uBase: { value: new THREE.Color(0xf4efe6) },
+  uShape: { value: 0 },
+  uSphereR: { value: 0.65 },
+};
+
+// Boolean combination done per fragment: each surface is kept only where it lies on the
+// combined solid. Exact for convex parts like a cube and a sphere.
+const CSG_GLSL = /* glsl */`
+  uniform int uShape;
+  uniform float uSphereR;
+  uniform bool uIsSphere;
+  varying vec3 vObj;
+
+  float sdSphere(vec3 p) { return length(p) - uSphereR; }
+  float sdBox(vec3 p) {
+    vec3 q = abs(p) - 0.5;
+    return length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0);
+  }
+
+  // Coverage in [0,1]. Full at the seam and fading over the next pixel, so the two surfaces
+  // overlap slightly instead of leaving a gap; the overlap sits behind the other surface.
+  float csgCoverage(bool front) {
+    float d = uIsSphere ? sdBox(vObj) : sdSphere(vObj); // distance to the other shape
+    float fw = max(fwidth(d), 1e-6);
+    if (uShape < 2) return front ? 1.0 : 0.0;
+    bool keepInside;
+    if (uShape == 2) { keepInside = false; if (!front) return 0.0; }
+    else if (uShape == 3) { keepInside = true; if (!front) return 0.0; }
+    else {
+      bool minuend = (uShape == 4) != uIsSphere;
+      // The subtracted shape shows its inner wall where it carves into the other.
+      if (minuend == !front) return 0.0;
+      keepInside = !minuend;
+    }
+    return clamp(1.0 + (keepInside ? -d : d) / fw, 0.0, 1.0);
+  }
+`;
+
+const material = new THREE.ShaderMaterial({
+  uniforms,
+  vertexShader: /* glsl */`
+    varying vec3 vPos;
+    varying vec3 vNormal;
+    varying vec3 vWorldNormal;
+    varying vec3 vObj;
+    void main() {
+      vObj = position;
+      // Cuts live in world space, so rotating the cube moves it through them.
+      vPos = (modelMatrix * vec4(position, 1.0)).xyz;
+      vWorldNormal = mat3(modelMatrix) * normal;
+      vNormal = normalize(normalMatrix * normal);
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }`,
+  fragmentShader: /* glsl */`
+    uniform vec3 uNormal[3];
+    uniform float uDensity[3];
+    uniform float uOn[3];
+    uniform vec3 uColor[3];
+    uniform float uLineWidth;
+    uniform bool uWidthByLight;
+    uniform float uMinWidth;
+    uniform bool uShading;
+    uniform vec3 uBase;
+    ${CSG_GLSL}
+    varying vec3 vPos;
+    varying vec3 vNormal;
+    varying vec3 vWorldNormal;
+
+    vec3 faceNormal;
+
+    float cutLine(vec3 n, float density, float width) {
+      float f = density * dot(vPos, n);
+      // Cuts per pixel; length() keeps diagonal lines as thin as straight ones.
+      float fw = density * length(vec2(dot(dFdx(vPos), n), dot(dFdy(vPos), n)));
+      float d = abs(fract(f + 0.5) - 0.5) / max(fw, 1e-5);
+      // Exact pixel coverage of the line, so sub-pixel widths still read as proportionally lighter.
+      float hw = 0.5 * width;
+      float line = clamp(min(hw, d + 0.5) - max(-hw, d - 0.5), 0.0, 1.0);
+      // As lines near pixel spacing, blend to their average coverage instead of aliasing into moire.
+      line = mix(line, min(width * fw, 1.0), smoothstep(0.12, 0.3, fw));
+      // A face lying flat against a cut has no mark across it.
+      return line * (1.0 - smoothstep(0.995, 0.9999, abs(dot(faceNormal, n))));
+    }
+
+    void main() {
+      float coverage = csgCoverage(gl_FrontFacing);
+      if (coverage <= 0.0) discard;
+      float side = gl_FrontFacing ? 1.0 : -1.0;
+      faceNormal = normalize(vWorldNormal);
+      vec3 L = normalize(vec3(0.4, 0.8, 0.6));
+      float light = max(dot(side * normalize(vNormal), L), 0.0);
+      // Engraving style: the slider sets the width in the darkest areas, lit areas thin out.
+      float width = uWidthByLight ? uLineWidth * mix(0.1, 1.0, 1.0 - light) : uLineWidth;
+      // Antialiased cutoff: where width varies across a surface, lines end cleanly at the threshold.
+      float keep = uMinWidth > 0.0 ? clamp((width - uMinWidth) / max(fwidth(width), 1e-4) + 0.5, 0.0, 1.0) : 1.0;
+      vec3 col = uBase;
+      for (int i = 0; i < 3; i++) {
+        col = mix(col, uColor[i], keep * uOn[i] * cutLine(uNormal[i], uDensity[i], width));
+      }
+      float shade = uShading ? 0.75 + 0.25 * light : 1.0;
+      gl_FragColor = vec4(col * shade, coverage);
+    }`,
+});
+
+material.side = THREE.DoubleSide;
+material.alphaToCoverage = true;
+const sphereMaterial = material.clone();
+// Warm cream cube and its cool complement for the sphere, both light enough for the cut lines.
+sphereMaterial.uniforms = { ...uniforms, uIsSphere: { value: true }, uBase: { value: new THREE.Color(0xe4ebf3) } };
+material.uniforms = { ...uniforms, uIsSphere: { value: false } };
+
+// Cube and sphere share one parent so they rotate as a unit.
+const model = new THREE.Group();
+model.rotation.set(0.5, -0.7, 0);
+scene.add(model);
+
+const cubeGeo = new THREE.BoxGeometry(1, 1, 1);
+const cube = new THREE.Mesh(cubeGeo, material);
+const sphere = new THREE.Mesh(new THREE.SphereGeometry(1, 128, 64), sphereMaterial);
+model.add(cube, sphere);
+
+// Cube edges, hidden where they fall outside the combined solid.
+const edgeMaterial = new THREE.ShaderMaterial({
+  uniforms: { uShape: uniforms.uShape, uSphereR: uniforms.uSphereR },
+  vertexShader: /* glsl */`
+    varying vec3 vObj;
+    void main() {
+      vObj = position;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }`,
+  fragmentShader: /* glsl */`
+    uniform int uShape;
+    uniform float uSphereR;
+    varying vec3 vObj;
+    void main() {
+      bool inSphere = length(vObj) < uSphereR;
+      // Union and cube − sphere keep edges outside the sphere; the others keep those inside.
+      if (uShape >= 2 && inSphere == (uShape == 2 || uShape == 4)) discard;
+      gl_FragColor = vec4(0.067, 0.067, 0.067, 1.0);
+    }`,
+});
+const cubeEdges = new THREE.LineSegments(new THREE.EdgesGeometry(cubeGeo), edgeMaterial);
+model.add(cubeEdges);
+
+// Cylinder geometry runs along y; rotate it onto x so a direction of 0° is left to right.
+const tubeGeo = new THREE.CylinderGeometry(TUBE_RADIUS, TUBE_RADIUS, 2.4, 64, 1, true).rotateZ(Math.PI / 2);
+const rimGeo = new THREE.EdgesGeometry(tubeGeo, 10);
+const tubeOutlines = TUBES.map(t => {
+  const g = new THREE.Group();
+  g.add(new THREE.Mesh(tubeGeo, new THREE.MeshBasicMaterial({ color: t.color, transparent: true, opacity: 0.05, side: THREE.DoubleSide, depthWrite: false })));
+  g.add(new THREE.LineSegments(rimGeo, new THREE.LineBasicMaterial({ color: t.color, transparent: true, opacity: 0.6 })));
+  scene.add(g);
+  return g;
+});
+
+const slider = (key, label, min, max, step, value) => `
+  <div class="row">
+    <label>${label} <span data-val="${key}"></span></label>
+    <input data-key="${key}" type="range" min="${min}" max="${max}" step="${step}" value="${value}">
+  </div>`;
+
+const sets = TUBES.map(t => {
+  const fs = document.createElement('fieldset');
+  fs.style.setProperty('--c', t.color);
+  fs.innerHTML = `
+    <legend><label><input data-key="on" type="checkbox" checked> ${t.name}</label></legend>
+    ${slider('direction', 'Tube direction', 0, 360, 1, t.direction)}
+    ${slider('density', 'Density', 1, 40, 0.5, t.density)}
+    ${slider('angle', 'Angle to tube', 0, 360, 1, t.angle)}`;
+  document.getElementById('tubes').appendChild(fs);
+  return fs;
+});
+
+const showTube = document.getElementById('showTube');
+const width = document.getElementById('width');
+const rad = THREE.MathUtils.degToRad;
+
+const shapeSel = document.getElementById('shape');
+const radius = document.getElementById('radius');
+
+function update() {
+  const shape = +shapeSel.value;
+  const r = +radius.value;
+  uniforms.uShape.value = shape;
+  uniforms.uSphereR.value = r;
+  if (sphere.geometry.parameters.radius !== r) {
+    // Real radius rather than scale, so the shader's shape tests see true positions.
+    sphere.geometry.dispose();
+    sphere.geometry = new THREE.SphereGeometry(r, 128, 64);
+  }
+  cube.visible = cubeEdges.visible = shape !== 1;
+  sphere.visible = shape !== 0;
+  document.getElementById('radiusRow').classList.toggle('off', shape === 0);
+  document.getElementById('radiusVal').textContent = r.toFixed(2);
+
+  sets.forEach((fs, i) => {
+    const get = k => fs.querySelector(`[data-key="${k}"]`);
+    const on = get('on').checked;
+    const dir = rad(+get('direction').value);
+    const angle = rad(+get('angle').value);
+
+    // Tube axis lies in the screen plane; the cut tilts from square-on toward the viewer.
+    uniforms.uNormal.value[i].set(Math.cos(angle) * Math.cos(dir), Math.cos(angle) * Math.sin(dir), Math.sin(angle));
+    uniforms.uDensity.value[i] = +get('density').value;
+    uniforms.uOn.value[i] = on ? 1 : 0;
+
+    tubeOutlines[i].rotation.z = dir;
+    tubeOutlines[i].visible = on && showTube.checked;
+    fs.classList.toggle('off', !on);
+    fs.querySelector('[data-val="direction"]').textContent = `${get('direction').value}°`;
+    fs.querySelector('[data-val="density"]').textContent = `${get('density').value} / unit`;
+    fs.querySelector('[data-val="angle"]').textContent = `${get('angle').value}°`;
+  });
+  uniforms.uLineWidth.value = +width.value;
+  uniforms.uWidthByLight.value = document.getElementById('widthByLight').checked;
+  const minWidth = +document.getElementById('minWidth').value;
+  uniforms.uMinWidth.value = minWidth;
+  document.getElementById('minWidthVal').textContent = minWidth ? `${minWidth.toFixed(2)} px` : 'off';
+  uniforms.uShading.value = document.getElementById('shading').checked;
+  document.getElementById('widthVal').textContent = `${(+width.value).toFixed(1)} px`;
+}
+document.getElementById('panel').addEventListener('input', update);
+document.getElementById('spread').addEventListener('click', () => {
+  // Lines are undirected, so 180° / 3 apart keeps every pair of families as far apart as possible.
+  const base = +sets[0].querySelector('[data-key="direction"]').value;
+  sets.forEach((fs, i) => { fs.querySelector('[data-key="direction"]').value = (base + i * 60) % 360; });
+  update();
+});
+update();
+
+// Drag rotates the cube about screen axes, so any orientation is reachable.
+const ROT_SPEED = 0.008;
+const qDelta = new THREE.Quaternion();
+let last = null;
+renderer.domElement.style.cursor = 'grab';
+renderer.domElement.addEventListener('pointerdown', e => {
+  last = { x: e.clientX, y: e.clientY };
+  renderer.domElement.setPointerCapture(e.pointerId);
+});
+renderer.domElement.addEventListener('pointermove', e => {
+  if (!last) return;
+  const axis = new THREE.Vector3(e.clientY - last.y, e.clientX - last.x, 0);
+  last = { x: e.clientX, y: e.clientY };
+  const len = axis.length();
+  if (len) model.quaternion.premultiply(qDelta.setFromAxisAngle(axis.divideScalar(len), len * ROT_SPEED));
+});
+addEventListener('pointerup', () => { last = null; });
+renderer.domElement.addEventListener('wheel', e => {
+  e.preventDefault();
+  camera.position.z = THREE.MathUtils.clamp(camera.position.z * Math.exp(e.deltaY * 0.001), 1.6, 12);
+}, { passive: false });
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+renderer.setAnimationLoop(() => renderer.render(scene, camera));
+</script>
+</body>
+</html>
