@@ -1094,6 +1094,7 @@ const FLOOR = { x: 10.05, top: 0, bottom: -0.7, back: -6.3, front: 7.3 }, MARGIN
 const corner = new THREE.Vector3();
 function fitView() {
   camera.zoom = 1;
+  camera.updateMatrixWorld(); // not yet set before the first frame is drawn
   camera.updateProjectionMatrix();
   model.position.set(0, 0, 0);
   let w = 2, h = 2;
