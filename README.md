@@ -1,0 +1,54 @@
+# Crosshatcher
+
+A real-time WebGL shader that renders 3D models as pen-and-ink engravings: crosshatched shading, stippled transitions, and hand-drawn outlines. Each page is a single self-contained HTML file built on [three.js](https://threejs.org).
+
+![Claude avatar rendered with crosshatching](docs/img/hatching-default.png)
+
+## How it works
+
+- **Projected hatching.** Three families of parallel lines are projected from the viewer onto the surface, so the hatching stays fixed on screen as the model rotates and scales with zoom, like a drawing made from one viewpoint.
+- **Tone from line width.** Lines are thick in shadow and taper toward the light. Thin lines break into dashes, then dots, before they vanish.
+- **Moiré control.** Line coverage blends to its average as spacing nears one pixel. "Spread directions evenly" and "Minimize moiré" pick angles that avoid beat patterns.
+- **Stippling.** Dots on a jittered grid feather the edge of solid black areas into the hatched tones.
+- **Hand-drawn noise.** Lines wobble and vary in weight, using noise that depends only on position along the line.
+- **Outlines.** A second pass scans surface direction and depth around each pixel. It draws a thick line at the silhouette and thinner lines at creases and depth jumps. The "Smooth outline edges" option (on by default) computes them at twice the screen resolution to soften stair-steps.
+- **Boolean shapes.** Cube and sphere unions, intersections and differences are resolved per fragment, with no mesh operations.
+
+## Demos
+
+Open the pages in `docs/`:
+
+| Page | Shows |
+| --- | --- |
+| `index.html` | Robot factory scene (default page) |
+| `index2.html` | Projected hatching on a cube, sphere, boolean combinations, the Stanford bunny and an animated Claude avatar |
+| `index3.html` | Sliced cube |
+
+Every control (direction, density, taper, line width, black threshold, stipple feather and size, noise, outline weights) updates live.
+
+| Stanford bunny | Cube ∪ sphere | Cube − sphere, color-coded |
+| --- | --- | --- |
+| ![Bunny](docs/img/bunny.png) | ![Union](docs/img/union.png) | ![Cube minus sphere with color-coded grids](docs/img/color-coded.png) |
+
+Color-coding shows which of the three line families draws each part of the image.
+
+## Run it
+
+Requires Python 3 and a browser with WebGL. three.js loads from a CDN, so you need a network connection.
+
+```sh
+make serve    # http://localhost:8765, override with PORT=9000
+make status
+make stop
+```
+
+Then open `http://localhost:8765/docs/` pages, for example `http://localhost:8765/docs/index2.html`.
+
+## Repository
+
+- `docs/`: the demo pages, with models embedded as gzipped base64.
+- `Makefile`: local server helper.
+
+## Credits
+
+Stanford bunny from the Stanford 3D Scanning Repository. The Claude avatar mesh was generated with Tripo, then rigged and animated in Blender.
