@@ -1,7 +1,8 @@
 PORT ?= 8765
 PIDFILE := .server.pid
+BLENDER ?= /Applications/Blender.app/Contents/MacOS/Blender
 
-.PHONY: help serve stop status
+.PHONY: help serve stop status addon
 
 .DEFAULT_GOAL := help
 
@@ -32,3 +33,6 @@ status: ## Show whether the server is running
 	else \
 		echo "Not running"; \
 	fi
+
+addon: ## Build the Blender add-on into dist/ (BLENDER=path/to/blender)
+	@mkdir -p dist && "$(BLENDER)" --factory-startup --command extension build --source-dir addon/crosshatch --output-dir dist

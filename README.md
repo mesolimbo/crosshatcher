@@ -46,10 +46,17 @@ make stop
 
 Then open `http://localhost:8765/docs/` pages, for example `http://localhost:8765/docs/index2.html`.
 
+## Blender add-on
+
+`addon/crosshatch` applies the same hatching, stipples and outlines to Blender renders, using the render's light, depth and normal passes. It works with Cycles and EEVEE in Blender 5.1 or later, updates live as you change settings, and can hatch animations. See [BLENDER.md](BLENDER.md) to install and use it.
+
+![A Blender render hatched by the add-on](docs/img/blender-hatched.png)
+
 ## Repository
 
 - `docs/`: the demo pages, with models embedded as gzipped base64.
-- `Makefile`: local server helper.
+- `addon/crosshatch`: the Blender add-on.
+- `Makefile`: local server and add-on build helpers.
 
 ## License
 

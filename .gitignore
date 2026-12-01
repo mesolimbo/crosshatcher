@@ -1,2 +1,4 @@
 .server.pid
 .DS_Store
+dist/
+__pycache__/
