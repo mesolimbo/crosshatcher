@@ -12,6 +12,7 @@ A real-time WebGL shader that renders 3D models as pen-and-ink engravings: cross
 - **Stippling.** Dots on a jittered grid feather the edge of solid black areas into the hatched tones.
 - **Hand-drawn noise.** Lines wobble and vary in weight, using noise that depends only on position along the line.
 - **Outlines.** A second pass scans surface direction and depth around each pixel. It draws a thick line at the silhouette and thinner lines at creases and depth jumps. The "Smooth outline edges" option (on by default) computes them at twice the screen resolution to soften stair-steps.
+- **SVG export.** "Save SVG" traces the ink (hatching, stipples, outlines) into vector paths with marching squares and places the shaded color underneath as an embedded image. The paths scale to any size, and the color layer is omitted when shading is off.
 - **Boolean shapes.** Cube and sphere unions, intersections and differences are resolved per fragment, with no mesh operations.
 
 ## Demos
@@ -48,6 +49,10 @@ Then open `http://localhost:8765/docs/` pages, for example `http://localhost:876
 
 - `docs/`: the demo pages, with models embedded as gzipped base64.
 - `Makefile`: local server helper.
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE). The embedded models keep their own terms (see Credits).
 
 ## Credits
 

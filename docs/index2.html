@@ -98,6 +98,9 @@
   <div class="row">
     <label><span><input id="smoothOutline" type="checkbox" checked> Smooth outline edges</span></label>
   </div>
+  <div class="row">
+    <button id="saveSvg" type="button">Save SVG</button>
+  </div>
   <div class="hint">The grids are projected straight from the viewer, so line spacing is the same on every surface. Drag to rotate the model, middle-drag to move it, scroll to zoom.</div>
 </div>
 
@@ -825,13 +828,13 @@ function darkestTone() {
   return 1 - bare;
 }
 
-function render() {
+function render(target = null, { outlines = true, paper = 0xfafafa } = {}) {
   const darkest = darkestTone();
   uniforms.uBlack.value = blackSetting < 1 ? blackSetting * darkest : 1;
   // With the black fill off, the halo gathers toward the darkest tone instead.
   uniforms.uFeatherEdge.value = blackSetting * darkest;
   // Cells a little wider than a dot, sized in pixels at zoom 1 so the pattern magnifies with the model.
-  uniforms.uStippleFreq.value = drawHeight /(2 * Math.tan(rad(camera.fov / 2)) * camera.position.z) / (1.6 * dotSetting);
+  uniforms.uStippleFreq.value = drawHeight / (2 * Math.tan(rad(camera.fov / 2)) * camera.position.z) / (1.6 * dotSetting);
   const z = camera.position.z, modelR = modelRadius();
   outlineMaterial.uniforms.uDepthRange.value.set(z - modelR, z + modelR);
   const halfH = Math.tan(rad(camera.fov / 2)) * camera.position.z / camera.zoom;
@@ -843,17 +846,167 @@ function render() {
   renderer.render(scene, camera);
 
   uniforms.uPass.value = 0;
-  renderer.setRenderTarget(null);
-  renderer.setClearColor(0xfafafa, 1);
+  renderer.setRenderTarget(target);
+  // Offscreen targets skip the display conversion, so the paper is set as a raw value there.
+  renderer.setClearColor(target ? new THREE.Color().setRGB((paper >> 16 & 255) / 255, (paper >> 8 & 255) / 255, (paper & 255) / 255, THREE.LinearSRGBColorSpace) : paper, 1);
   renderer.render(scene, camera);
+  if (!outlines) { renderer.setRenderTarget(null); return; }
 
   renderer.setRenderTarget(outlineTarget);
   renderer.render(outlineScene, outlineCamera);
-  renderer.setRenderTarget(null);
+  renderer.setRenderTarget(target);
   renderer.autoClear = false;
   renderer.render(blitScene, outlineCamera);
   renderer.autoClear = true;
+  renderer.setRenderTarget(null);
 }
+
+// ---- SVG export: the ink is traced into vector paths, the shaded colour sits underneath as an image ----
+const INK_LUM = 0.067, INK_THRESHOLD = 0.4; // ink grey level; coverage that counts as ink (thin lines are lighter)
+const SIMPLIFY = 0.15; // device pixels; path points closer than this to a straight line are dropped
+
+// Marching squares over the ink coverage, joining segments into closed loops (even-odd filled).
+function traceInk(rgba, w, h, scale) {
+  const W = w + 2, H = h + 2, T = INK_THRESHOLD; // one empty pixel around the image closes every loop
+  const f = new Float32Array(W * H);
+  for (let y = 0; y < h; y++) {
+    const row = (h - 1 - y) * w * 4; // readback rows run bottom to top
+    for (let x = 0; x < w; x++) f[(y + 1) * W + x + 1] = Math.min(Math.max((1 - rgba[row + x * 4] / 255) / (1 - INK_LUM), 0), 1);
+  }
+  // Each cell edge holds at most one contour point: id = 2 * (pixel index) + (0 horizontal, 1 vertical).
+  const na = new Int32Array(W * H * 2).fill(-1), nb = new Int32Array(W * H * 2).fill(-1);
+  const link = (p, q) => {
+    if (na[p] < 0) na[p] = q; else nb[p] = q;
+    if (na[q] < 0) na[q] = p; else nb[q] = p;
+  };
+  for (let y = 0; y < H - 1; y++) {
+    for (let x = 0; x < W - 1; x++) {
+      const i = y * W + x;
+      const tl = f[i], tr = f[i + 1], br = f[i + W + 1], bl = f[i + W];
+      const code = (tl >= T ? 1 : 0) | (tr >= T ? 2 : 0) | (br >= T ? 4 : 0) | (bl >= T ? 8 : 0);
+      if (code === 0 || code === 15) continue;
+      const top = 2 * i, bottom = 2 * (i + W), left = 2 * i + 1, right = 2 * (i + 1) + 1;
+      const centre = (tl + tr + br + bl) / 4 >= T;
+      switch (code) {
+        case 1: case 14: link(left, top); break;
+        case 2: case 13: link(top, right); break;
+        case 3: case 12: link(left, right); break;
+        case 4: case 11: link(right, bottom); break;
+        case 6: case 9: link(top, bottom); break;
+        case 7: case 8: link(left, bottom); break;
+        case 5: if (centre) { link(left, bottom); link(top, right); } else { link(left, top); link(right, bottom); } break;
+        case 10: if (centre) { link(left, top); link(right, bottom); } else { link(top, right); link(left, bottom); } break;
+      }
+    }
+  }
+  const seen = new Uint8Array(na.length), xs = [], ys = [], keep = [], stack = [], out = [];
+  const place = id => {
+    const e = id >> 1, x = e % W, y = (e - x) / W;
+    if (id & 1) { xs.push(x - 0.5); ys.push(y + (T - f[e]) / (f[e + W] - f[e]) - 0.5); }
+    else { xs.push(x + (T - f[e]) / (f[e + 1] - f[e]) - 0.5); ys.push(y - 0.5); }
+  };
+  const num = v => Math.round(v / scale * 100) / 100;
+  for (let start = 0; start < na.length; start++) {
+    if (na[start] < 0 || seen[start]) continue;
+    xs.length = ys.length = 0;
+    for (let prev = -1, cur = start; ;) {
+      seen[cur] = 1;
+      place(cur);
+      const next = na[cur] === prev ? nb[cur] : na[cur];
+      prev = cur; cur = next;
+      if (cur === start) break;
+    }
+    xs.push(xs[0]); ys.push(ys[0]);
+    // Douglas-Peucker on the loop, which is closed by repeating its first point.
+    const n = xs.length;
+    keep.length = 0; keep.length = n; keep[0] = keep[n - 1] = 1;
+    stack.length = 0; stack.push(0, n - 1);
+    while (stack.length) {
+      const b = stack.pop(), a = stack.pop();
+      const dx = xs[b] - xs[a], dy = ys[b] - ys[a], len = Math.hypot(dx, dy);
+      let far = -1, farD = SIMPLIFY;
+      for (let k = a + 1; k < b; k++) {
+        const d = len ? Math.abs(dx * (ys[k] - ys[a]) - dy * (xs[k] - xs[a])) / len : Math.hypot(xs[k] - xs[a], ys[k] - ys[a]);
+        if (d > farD) { far = k; farD = d; }
+      }
+      if (far >= 0) { keep[far] = 1; stack.push(a, far, far, b); }
+    }
+    let kept = 0;
+    for (let k = 0; k < n - 1; k++) if (keep[k]) kept++;
+    if (kept < 3) continue;
+    let d = '';
+    for (let k = 0; k < n - 1; k++) if (keep[k]) d += `${d ? ' ' : 'M'}${num(xs[k])} ${num(ys[k])}`;
+    out.push(d + 'Z');
+  }
+  return out.join('');
+}
+
+function pixelsToPng(rgba, w, h) {
+  const canvas = Object.assign(document.createElement('canvas'), { width: w, height: h });
+  const data = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) data.set(rgba.subarray((h - 1 - y) * w * 4, (h - y) * w * 4), y * w * 4);
+  canvas.getContext('2d').putImageData(new ImageData(data, w, h), 0, 0);
+  return canvas.toDataURL('image/png');
+}
+
+function buildSvg({ w, h, ratio, ink, color }) {
+  const cw = Math.round(w / ratio * 100) / 100, ch = Math.round(h / ratio * 100) / 100;
+  return `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${cw}" height="${ch}" viewBox="0 0 ${cw} ${ch}">`
+    + `<rect width="${cw}" height="${ch}" fill="#fafafa"/>`
+    + (color ? `<image width="${cw}" height="${ch}" xlink:href="${pixelsToPng(color, w, h)}"/>` : '')
+    + `<path fill="#111" fill-rule="evenodd" d="${traceInk(ink, w, h, ratio)}"/></svg>`;
+}
+
+function saveSvgFile(capture, button) {
+  const label = button.textContent;
+  button.disabled = true; button.textContent = 'Saving…';
+  // Let the label paint before the synchronous trace starts.
+  setTimeout(() => {
+    try {
+      const url = URL.createObjectURL(new Blob([buildSvg(capture())], { type: 'image/svg+xml' }));
+      Object.assign(document.createElement('a'), { href: url, download: 'crosshatch.svg' }).click();
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
+    } finally { button.disabled = false; button.textContent = label; }
+  }, 30);
+}
+
+// Draws the view twice offscreen: ink only (shading off, so paper is white), then the shaded colour with no ink.
+function captureLayers() {
+  const size = renderer.getDrawingBufferSize(new THREE.Vector2());
+  const w = size.x, h = size.y;
+  const target = new THREE.WebGLRenderTarget(w, h, { samples: 4 });
+  const read = () => {
+    const buf = new Uint8Array(w * h * 4);
+    renderer.readRenderTargetPixels(target, 0, 0, w, h, buf);
+    return buf;
+  };
+  const saved = { shading: uniforms.uShading.value, colorCode: uniforms.uColorCode.value, on: uniforms.uOn.value.slice(), feather: uniforms.uFeather.value, black: blackSetting };
+  let ink, color = null;
+  try {
+    uniforms.uShading.value = false;
+    uniforms.uColorCode.value = false;
+    render(target, { paper: 0xffffff });
+    ink = read();
+    if (saved.shading) {
+      uniforms.uShading.value = true;
+      uniforms.uOn.value.fill(0);
+      uniforms.uFeather.value = 0;
+      blackSetting = 1;
+      render(target, { outlines: false });
+      color = read();
+    }
+  } finally {
+    uniforms.uShading.value = saved.shading;
+    uniforms.uColorCode.value = saved.colorCode;
+    uniforms.uOn.value.splice(0, saved.on.length, ...saved.on);
+    uniforms.uFeather.value = saved.feather;
+    blackSetting = saved.black;
+    target.dispose();
+    update();
+  }
+  return { w, h, ratio: renderer.getPixelRatio(), ink, color };
+}
+document.getElementById('saveSvg').addEventListener('click', e => saveSvgFile(captureLayers, e.currentTarget));
 
 renderer.setAnimationLoop(now => {
   if (avatar.visible && avatarAnim) {
