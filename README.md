@@ -17,14 +17,14 @@ A real-time WebGL shader that renders 3D models as pen-and-ink engravings: cross
 
 ## Demos
 
-Open the pages in `docs/`:
+Live on GitHub Pages, or open the pages in `docs/` locally. On `index.html` and `photo.html`, add `?admin=true` to the address to show the settings panel.
 
 | Page | Shows |
 | --- | --- |
-| `index.html` | Robot factory scene (default page) |
-| `index2.html` | Projected hatching on a cube, sphere, boolean combinations, the Stanford bunny and an animated Claude avatar |
-| `index3.html` | Sliced cube |
-| `photo.html` | The same hatching on a photo you upload or drop on the page: tone from its brightness, lines from its edges |
+| [index.html](https://mesolimbo.github.io/crosshatcher/) | Robot factory scene (default page) |
+| [index2.html](https://mesolimbo.github.io/crosshatcher/index2.html) | Projected hatching on a cube, sphere, boolean combinations, the Stanford bunny and an animated Claude avatar |
+| [index3.html](https://mesolimbo.github.io/crosshatcher/index3.html) | Sliced cube |
+| [photo.html](https://mesolimbo.github.io/crosshatcher/photo.html) | The same hatching on a photo you upload or drop on the page: tone from its brightness, lines from its edges |
 
 Every control (direction, density, taper, line width, black threshold, stipple feather and size, noise, outline weights) updates live.
 
