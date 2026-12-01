@@ -24,6 +24,7 @@ Open the pages in `docs/`:
 | `index.html` | Robot factory scene (default page) |
 | `index2.html` | Projected hatching on a cube, sphere, boolean combinations, the Stanford bunny and an animated Claude avatar |
 | `index3.html` | Sliced cube |
+| `photo.html` | The same hatching on a photo you upload or drop on the page: tone from its brightness, lines from its edges |
 
 Every control (direction, density, taper, line width, black threshold, stipple feather and size, noise, outline weights) updates live.
 

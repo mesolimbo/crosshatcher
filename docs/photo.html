@@ -1,0 +1,738 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Shrinkwrap: photo</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html, body { margin: 0; height: 100%; background: #fafafa; font: 13px system-ui, sans-serif; color: #222; overflow: hidden; }
+  #panel {
+    position: absolute; top: 12px; left: 12px; width: 260px; max-height: calc(100% - 24px); overflow-y: auto;
+    padding: 12px 14px; box-sizing: border-box;
+    background: rgba(255,255,255,.92); border: 1px solid #ddd; border-radius: 8px;
+    box-shadow: 0 2px 8px rgba(0,0,0,.06);
+  }
+  #panel h1 { font-size: 14px; margin: 0 0 8px; display: flex; justify-content: space-between; align-items: center; }
+  #panel.closed > :not(h1) { display: none; }
+  #panel.closed { width: auto; }
+  #panel.closed h1 { margin: 0; gap: 12px; }
+  fieldset { border: 1px solid #e3e3e3; border-left: 4px solid var(--c); border-radius: 6px; margin: 0 0 10px; padding: 6px 10px 8px; }
+  legend { padding: 0 4px; font-weight: 600; }
+  fieldset.off .row { opacity: .4; pointer-events: none; }
+  .row { margin: 6px 0; }
+  .row label { display: flex; justify-content: space-between; margin-bottom: 2px; }
+  .row input[type=range] { width: 100%; }
+  .hint { color: #777; font-size: 12px; margin-top: 8px; }
+  #drop {
+    position: absolute; inset: 24px; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 12px; border: 2px dashed #ccc; border-radius: 12px; font-size: 16px; color: #555; pointer-events: none;
+  }
+  #drop button, #open { pointer-events: auto; font: inherit; padding: 6px 14px; cursor: pointer; }
+  #drop .error { color: #b3261e; font-size: 13px; min-height: 1em; margin: 0; }
+  #drop p { margin: 0; }
+  #drop[hidden] { display: none; }
+  body.dragging #drop[hidden] { display: flex; }
+  body.dragging #drop { background: rgba(250,250,250,.85); border-color: #1f6fd1; }
+  #open { position: absolute; top: 12px; right: 12px; font-size: 13px; }
+</style>
+<script type="importmap">
+{ "imports": { "three": "https://unpkg.com/three@0.170.0/build/three.module.js" } }
+</script>
+</head>
+<body>
+<div id="panel"></div>
+<div id="drop"><p>Drop a photo here</p><button type="button">Choose a photo</button><p class="error"></p></div>
+<button id="open" type="button" hidden>Open photo</button>
+<script type="module">
+import * as THREE from 'three';
+
+// The hatching of index.html, with the photo's brightness in place of the light on 3D surfaces and
+// lines traced from its edges in place of the outlines. Add ?admin=true to the address to show the
+// settings panel; Save keeps its values in this browser and they replace these.
+const DEFAULTS = {
+  grids: [
+    { on: true, direction: 194, density: 100, fade: 1.55 },
+    { on: true, direction: 261, density: 70, fade: 1.2 },
+    { on: true, direction: 303, density: 82.5, fade: 0.85 },
+  ],
+  lineWidth: 4.8,
+  widthByLight: true,
+  colorCode: false,
+  black: 0.84,
+  feather: 0.86,
+  dot: 3.3,
+  noise: 0.95,
+  underlay: 0,        // how much of the photo shows under the ink
+  blackPoint: 0.08,   // brightness at and below which the tone is darkest
+  whitePoint: 0.85,   // brightness at and above which the tone is lightest
+  gamma: 1,           // above 1 darkens the midtones
+  fill: 0.28,         // tone the darkest areas keep, as the fill light does in index.html
+  toneBlur: 1.5,      // analysis pixels; smooths grain before it becomes tone
+  edges: 0.55,        // amount of edge lines, 0 = off
+  edgeScale: 2,       // analysis pixels; larger finds broader edges
+};
+const STORE_KEY = 'shrinkwrap-photo-settings';
+const GRID_NAMES = ['Grid A', 'Grid B', 'Grid C'], GRID_COLORS = ['#d62828', '#1f6fd1', '#2a9d3f'];
+const S = structuredClone(DEFAULTS);
+function adopt(saved) {
+  for (const key of Object.keys(DEFAULTS)) {
+    if (key === 'grids') S.grids.forEach((g, i) => Object.assign(g, saved?.grids?.[i]));
+    else if (saved && typeof saved[key] === typeof DEFAULTS[key]) S[key] = saved[key];
+  }
+}
+const ADMIN = new URLSearchParams(location.search).get('admin') === 'true';
+try { if (ADMIN) adopt(JSON.parse(localStorage.getItem(STORE_KEY))); } catch { /* no saved settings, or storage is blocked */ }
+const INK = 0.067, PAPER = 0xfafafa;
+const N = S.grids.length;
+const ANALYSIS = 1024; // the photo is resampled so its longer side has this many pixels before analysis
+
+const canvas = document.createElement('canvas');
+const renderer = new THREE.WebGLRenderer({ canvas, context: canvas.getContext('webgl2', { alpha: false, antialias: true }) });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+document.body.appendChild(renderer.domElement);
+
+// The view is 2 units tall at zoom 1, the photo 2 units tall. Densities use index.html's units, so
+// the same numbers give the same spacing on screen.
+const scene = new THREE.Scene();
+const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, -1, 1);
+const rad = THREE.MathUtils.degToRad;
+const UNIT = 1 / (Math.tan(rad(20)) * 3.6);
+
+const uniforms = {
+  uDir: { value: S.grids.map(() => new THREE.Vector2(1, 0)) },
+  uDensity: { value: S.grids.map(() => 1) },
+  uOn: { value: S.grids.map(() => 1) },
+  uColor: { value: GRID_COLORS.map(c => new THREE.Color(c)) },
+  uFade: { value: S.grids.map(() => 0) },
+  uLineWidth: { value: 1 },
+  uWidthByLight: { value: true },
+  uColorCode: { value: false },
+  uBlack: { value: 1 },
+  uNoise: { value: 0 },
+  uFeather: { value: 0 },
+  uFeatherEdge: { value: 1 },
+  uDot: { value: 2.2 },
+  uStippleFreq: { value: 1 },
+  uPhoto: { value: null },
+  uAnalysis: { value: null }, // r: smoothed brightness, g: difference of blurs, negative on the dark side of edges
+  uUnderlay: { value: 0 },
+  uLevels: { value: new THREE.Vector3(0, 1, 1) }, // black point, white point, gamma
+  uFill: { value: 0 },
+  uEdge: { value: 0 },        // difference below minus this is ink; 0 = off
+};
+
+const hatch = new THREE.ShaderMaterial({
+  uniforms,
+  vertexShader: /* glsl */`
+    varying vec2 vUv;
+    varying vec2 vPos;
+    void main() {
+      vUv = uv;
+      vPos = position.xy;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }`,
+  fragmentShader: /* glsl */`
+    uniform vec2 uDir[${N}];
+    uniform float uDensity[${N}];
+    uniform float uOn[${N}];
+    uniform vec3 uColor[${N}];
+    uniform float uFade[${N}];
+    uniform float uLineWidth;
+    uniform bool uWidthByLight;
+    uniform bool uColorCode;
+    uniform float uNoise;
+    uniform float uFeather, uFeatherEdge, uDot, uStippleFreq;
+    uniform float uBlack;
+    uniform sampler2D uPhoto, uAnalysis;
+    uniform float uUnderlay;
+    uniform vec3 uLevels;
+    uniform float uFill;
+    uniform float uEdge;
+    varying vec2 vUv;
+    varying vec2 vPos;
+
+    // Position on the photo, so the grids pan and zoom with it.
+    vec2 screenPos() { return vPos; }
+
+    float hash(vec3 p) { return fract(sin(dot(p, vec3(127.1, 311.7, 74.7))) * 43758.5453); }
+    float vnoise(vec3 p) {
+      vec3 i = floor(p), f = fract(p);
+      f = f * f * (3.0 - 2.0 * f);
+      return mix(mix(mix(hash(i), hash(i + vec3(1, 0, 0)), f.x),
+                     mix(hash(i + vec3(0, 1, 0)), hash(i + vec3(1, 1, 0)), f.x), f.y),
+                 mix(mix(hash(i + vec3(0, 0, 1)), hash(i + vec3(1, 0, 1)), f.x),
+                     mix(hash(i + vec3(0, 1, 1)), hash(i + vec3(1, 1, 1)), f.x), f.y), f.z);
+    }
+
+    // tone: this grid's average ink coverage here (width × lines per pixel), using the average taper.
+    float gridLine(vec2 n, float density, float width, float fade, float gi, out float tone) {
+      vec2 s = screenPos();
+      float f = density * dot(s, n);
+      float fw = density * length(vec2(dot(dFdx(s), n), dot(dFdy(s), n)));
+      float idx = floor(f + 0.5);
+      float wobble = 0.0, lighten = 0.0;
+      float along = density * dot(s, vec2(-n.y, n.x));
+      if (uNoise > 0.0) {
+        wobble = (vnoise(vec3(along * 0.35, 0.0, gi * 3.1)) * 2.0 - 1.0) * 0.12 * uNoise;
+        lighten = uNoise * hash(vec3(idx, gi, 1.7));
+      }
+      float shift = lighten * 0.03 * 0.9 * uLineWidth;
+      float w = fade > 0.0 ? width * smoothstep(fade + shift, 2.0 * fade + shift, width) : width;
+      float wAvg = fade > 0.0 ? width * smoothstep(fade, 2.0 * fade, width) : width;
+      float d = abs(f + wobble - idx) / max(fw, 1e-5);
+      float present = 1.0;
+      if (uNoise > 0.0 && fade > 0.0) {
+        // Stippled taper: where a line thins toward the light it breaks into dashes, then dots.
+        float t = smoothstep(fade + shift, 2.0 * fade + shift, width);
+        float cellPx = 3.0 * uDot;
+        float a = along / max(fw, 1e-5) / cellPx + hash(vec3(idx, gi, 4.3)) * 17.0;
+        present = step(hash(vec3(idx, floor(a), gi + 9.1)), mix(1.0, t, uNoise));
+        float halfLen = 0.6 * cellPx * mix(1.0, smoothstep(0.25, 0.95, t), uNoise);
+        d = length(vec2(max(abs(fract(a) - 0.5) * cellPx - halfLen, 0.0), d));
+        float dotW = clamp(width, 0.6 * uDot, uDot) * smoothstep(0.0, 0.15, t) * (1.0 - smoothstep(0.6, 1.0, t));
+        w = max(w, uNoise * dotW);
+      }
+      float hw = 0.5 * w;
+      float line = present * clamp(min(hw, d + 0.5) - max(-hw, d - 0.5), 0.0, 1.0);
+      tone = min(wAvg * fw, 1.0);
+      return mix(line, tone, smoothstep(0.12, 0.3, fw));
+    }
+
+    float stipple(float amount, float layer) {
+      float turn = 0.6 + layer * 1.1;
+      vec2 q = mat2(cos(turn), -sin(turn), sin(turn), cos(turn)) * screenPos() * uStippleFreq * (1.0 + 0.23 * layer);
+      float pxPerCell = 1.0 / max(length(dFdx(q)), 1e-5);
+      vec2 base = floor(q);
+      float cov = 0.0;
+      for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+          vec2 c = base + vec2(x, y);
+          vec2 centre = c + 0.2 + 0.6 * vec2(hash(vec3(c, layer + 3.7)), hash(vec3(c, layer + 8.3)));
+          float r = 0.5 * uDot * (0.7 + 0.5 * hash(vec3(c, layer + 5.9)));
+          cov = max(cov, step(hash(vec3(c, layer + 0.5)), amount) * clamp(r - length(q - centre) * pxPerCell + 0.5, 0.0, 1.0));
+        }
+      }
+      return cov;
+    }
+
+    void main() {
+      vec2 a = texture2D(uAnalysis, vUv).rg;
+      float light = uFill + (1.0 - uFill) * pow(clamp((a.r - uLevels.x) / max(uLevels.y - uLevels.x, 1e-3), 0.0, 1.0), uLevels.z);
+      float width = uWidthByLight ? uLineWidth * mix(0.1, 1.0, 1.0 - light) : uLineWidth;
+      vec3 col = mix(vec3(1.0), texture2D(uPhoto, vUv).rgb, uUnderlay);
+      float bare = 1.0;
+      for (int i = 0; i < ${N}; i++) {
+        vec3 ink = uColorCode ? uColor[i] : vec3(${INK});
+        float tone;
+        col = mix(col, ink, uOn[i] * gridLine(uDir[i], uDensity[i], width, uFade[i], float(i), tone));
+        bare *= 1.0 - uOn[i] * tone;
+      }
+      float dark = 1.0 - bare;
+      if (uBlack < 1.0) col = mix(col, vec3(${INK}), clamp((dark - uBlack) / max(fwidth(dark), 1e-5) + 0.5, 0.0, 1.0));
+      if (uFeather > 0.0) {
+        float near = smoothstep(uFeatherEdge * (1.0 - uFeather), uFeatherEdge, dark);
+        float amount = near * near;
+        col = mix(col, vec3(${INK}), max(stipple(amount, 0.0), stipple(amount * 0.7, 1.0)));
+      }
+      // Edge lines: the dark side of each edge, antialiased over one pixel at any zoom.
+      if (uEdge > 0.0) col = mix(col, vec3(${INK}), clamp((-a.g - uEdge) / max(fwidth(a.g), 1e-5) + 0.5, 0.0, 1.0));
+      gl_FragColor = vec4(col, 1.0);
+    }`,
+});
+const plane = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), hatch);
+plane.visible = false; // until a photo is loaded
+scene.add(plane);
+
+// ---- Photo analysis: brightness, smoothed for tone, and a difference of two blurs for edges ----
+let photo = null; // { w, h, lum }
+
+// Gaussian blur approximated by three box blurs, so the cost does not grow with sigma.
+function boxPass(src, dst, lines, len, lineStride, step, r) {
+  const k = 1 / (2 * r + 1);
+  for (let l = 0; l < lines; l++) {
+    const o = l * lineStride;
+    let acc = 0;
+    for (let i = -r; i <= r; i++) acc += src[o + Math.min(Math.max(i, 0), len - 1) * step];
+    for (let i = 0; i < len; i++) {
+      dst[o + i * step] = acc * k;
+      acc += src[o + Math.min(i + r + 1, len - 1) * step] - src[o + Math.max(i - r, 0) * step];
+    }
+  }
+}
+function gauss(src, w, h, sigma) {
+  const ideal = Math.sqrt(12 * sigma * sigma / 3 + 1);
+  let lo = Math.floor(ideal);
+  if (lo % 2 === 0) lo--;
+  const m = Math.round((12 * sigma * sigma - 3 * lo * lo - 12 * lo - 9) / (-4 * lo - 4));
+  let a = Float32Array.from(src), b = new Float32Array(src.length);
+  for (let i = 0; i < 3; i++) {
+    const r = ((i < m ? lo : lo + 2) - 1) / 2;
+    if (r <= 0) continue;
+    boxPass(a, b, h, w, w, 1, r);
+    boxPass(b, a, w, h, 1, w, r);
+  }
+  return a;
+}
+
+function analyse() {
+  if (!photo) return;
+  const { w, h, lum } = photo;
+  const tone = gauss(lum, w, h, S.toneBlur);
+  const fine = gauss(lum, w, h, S.edgeScale), broad = gauss(lum, w, h, S.edgeScale * 1.6);
+  const data = new Uint16Array(w * h * 2);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x, o = ((h - 1 - y) * w + x) * 2; // texture rows run bottom to top
+      data[o] = THREE.DataUtils.toHalfFloat(tone[i]);
+      data[o + 1] = THREE.DataUtils.toHalfFloat(fine[i] - broad[i]);
+    }
+  }
+  const tex = new THREE.DataTexture(data, w, h, THREE.RGFormat, THREE.HalfFloatType);
+  tex.minFilter = tex.magFilter = THREE.LinearFilter;
+  tex.needsUpdate = true;
+  uniforms.uAnalysis.value?.dispose();
+  uniforms.uAnalysis.value = tex;
+  dirty = true;
+}
+
+async function loadPhoto(src) {
+  const img = new Image();
+  img.src = src;
+  await img.decode();
+  const s = ANALYSIS / Math.max(img.naturalWidth, img.naturalHeight);
+  const w = Math.round(img.naturalWidth * s), h = Math.round(img.naturalHeight * s);
+  const c = Object.assign(document.createElement('canvas'), { width: w, height: h });
+  const ctx = c.getContext('2d', { willReadFrequently: true });
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(img, 0, 0, w, h);
+  const px = ctx.getImageData(0, 0, w, h).data;
+  const lum = new Float32Array(w * h);
+  for (let i = 0; i < lum.length; i++) lum[i] = (0.2126 * px[i * 4] + 0.7152 * px[i * 4 + 1] + 0.0722 * px[i * 4 + 2]) / 255;
+  photo = { w, h, lum };
+  const tex = new THREE.CanvasTexture(c);
+  tex.minFilter = THREE.LinearFilter;
+  tex.generateMipmaps = false;
+  uniforms.uPhoto.value?.dispose();
+  uniforms.uPhoto.value = tex;
+  plane.scale.x = w / h;
+  analyse();
+  userZoom = 1;
+  camera.position.set(0, 0, 0);
+  fitView();
+}
+
+// Pixel-sized settings scale with zoom, so zooming acts like moving the paper closer.
+let userZoom = 1, fitZoom = 1, dirty = true;
+function applySettings() {
+  camera.zoom = userZoom * fitZoom;
+  camera.updateProjectionMatrix();
+  const size = renderer.getDrawingBufferSize(new THREE.Vector2());
+  const pxPerUnit = size.y / 2; // device pixels per unit at zoom 1
+  let bare = 1;
+  S.grids.forEach((g, i) => {
+    uniforms.uOn.value[i] = g.on ? 1 : 0;
+    uniforms.uDir.value[i].set(Math.cos(rad(g.direction)), Math.sin(rad(g.direction)));
+    uniforms.uDensity.value[i] = g.density / UNIT;
+    uniforms.uFade.value[i] = g.fade * camera.zoom;
+    if (g.on) bare *= 1 - Math.min(S.lineWidth * g.density / UNIT / pxPerUnit, 1);
+  });
+  uniforms.uLineWidth.value = S.lineWidth * camera.zoom;
+  uniforms.uWidthByLight.value = S.widthByLight;
+  uniforms.uColorCode.value = S.colorCode;
+  uniforms.uNoise.value = S.noise;
+  uniforms.uBlack.value = S.black < 1 ? S.black * (1 - bare) : 1;
+  uniforms.uFeather.value = S.feather;
+  uniforms.uFeatherEdge.value = S.black * (1 - bare);
+  uniforms.uDot.value = S.dot * camera.zoom;
+  uniforms.uStippleFreq.value = pxPerUnit / (1.6 * S.dot);
+  uniforms.uUnderlay.value = S.underlay;
+  uniforms.uLevels.value.set(S.blackPoint, S.whitePoint, S.gamma);
+  uniforms.uFill.value = S.fill;
+  // A step between two tones gives a difference of about a tenth of their gap at its peak.
+  uniforms.uEdge.value = S.edges > 0 ? THREE.MathUtils.lerp(0.05, 0.003, S.edges) : 0;
+  dirty = true;
+}
+
+// ---- Settings panel ----
+const panel = document.getElementById('panel');
+panel.hidden = !ADMIN;
+const synced = [];
+const el = (tag, parent, props = {}) => parent.appendChild(Object.assign(document.createElement(tag), props));
+function slider(parent, label, obj, key, min, max, step, format, onInput = applySettings) {
+  const row = el('div', parent, { className: 'row' });
+  const head = el('label', row, { textContent: label + ' ' });
+  const val = el('span', head);
+  const input = el('input', row, { type: 'range', min, max, step });
+  const sync = () => { input.value = obj[key]; val.textContent = format(obj[key]); };
+  input.addEventListener('input', () => { obj[key] = +input.value; sync(); onInput(); });
+  synced.push(sync);
+}
+function checkbox(parent, label, obj, key, onChange) {
+  const head = el('label', parent);
+  const span = el('span', head);
+  const input = el('input', span, { type: 'checkbox' });
+  span.append(' ' + label);
+  const sync = () => { input.checked = obj[key]; onChange?.(obj[key]); };
+  input.addEventListener('input', () => { obj[key] = input.checked; sync(); applySettings(); });
+  synced.push(sync);
+}
+const syncAll = () => { synced.forEach(sync => sync()); applySettings(); if (photo) analyse(); };
+const pxFmt = v => (v ? `${v.toFixed(1)} px` : 'off'), pctFmt = v => (v ? `${Math.round(v * 100)}%` : 'off'), degFmt = v => `${v}°`;
+
+// Each grid is a wave with frequency vector k = density·(cos θ, sin θ). Moiré is any low-order
+// combination m·kA + n·kB + p·kC whose frequency is low (a large, visible beat pattern).
+const MIN_SEPARATION = 20;
+function moireCombos(n) {
+  const out = [];
+  const walk = c => {
+    if (c.length === n) {
+      const order = c.reduce((a, v) => a + Math.abs(v), 0);
+      if (c.filter(v => v).length >= 2 && order <= 4) out.push({ c, w: 0.5 ** (order - 2) });
+      return;
+    }
+    for (let v = -2; v <= 2; v++) walk([...c, v]);
+  };
+  walk([]);
+  return out;
+}
+function minimizeMoire(info) {
+  const active = S.grids.filter(g => g.on);
+  if (active.length < 2) { info.textContent = 'Needs at least two grids turned on.'; return; }
+  const dens = active.map(g => g.density);
+  const ref = 0.5 * Math.min(...dens);
+  const combos = moireCombos(active.length);
+  const base = active[0].direction;
+  const kx = new Float64Array(active.length), ky = new Float64Array(active.length);
+  const score = dirs => {
+    for (let i = 0; i < dirs.length; i++) {
+      for (let j = 0; j < i; j++) {
+        const d = Math.abs(dirs[i] - dirs[j]) % 180;
+        if (Math.min(d, 180 - d) < MIN_SEPARATION) return Infinity;
+      }
+      kx[i] = dens[i] * Math.cos(rad(dirs[i]));
+      ky[i] = dens[i] * Math.sin(rad(dirs[i]));
+    }
+    let total = 0;
+    for (const { c, w } of combos) {
+      let x = 0, y = 0;
+      for (let i = 0; i < c.length; i++) { x += c[i] * kx[i]; y += c[i] * ky[i]; }
+      total += w * ref * ref / Math.max(x * x + y * y, 1e-6);
+    }
+    return total;
+  };
+  let best = null, bestScore = Infinity;
+  const offsets = active.length === 3
+    ? Array.from({ length: 180 * 180 }, (_, i) => [Math.floor(i / 180), i % 180])
+    : Array.from({ length: 180 }, (_, i) => [i]);
+  for (const off of offsets) {
+    const dirs = [base, ...off.map(o => base + o)];
+    const sc = score(dirs);
+    if (sc < bestScore) { bestScore = sc; best = dirs; }
+  }
+  const before = score(active.map(g => g.direction));
+  active.forEach((g, i) => { g.direction = Math.round(best[i]) % 360; });
+  syncAll();
+  const fmt = v => (v === Infinity ? 'n/a' : v.toFixed(2));
+  info.textContent = `Moiré score ${fmt(before)} → ${fmt(bestScore)} (lower is better).`;
+}
+
+const fileInput = el('input', document.body, { type: 'file', accept: 'image/*', hidden: true });
+{
+  const title = el('h1', panel, { textContent: 'Projected hatching' });
+  const toggle = el('button', title, { type: 'button', textContent: 'Hide' });
+  toggle.addEventListener('click', () => { toggle.textContent = panel.classList.toggle('closed') ? 'Settings' : 'Hide'; });
+  S.grids.forEach((g, i) => {
+    const fs = el('fieldset', panel);
+    fs.style.setProperty('--c', GRID_COLORS[i]);
+    checkbox(el('legend', fs), GRID_NAMES[i], g, 'on', on => fs.classList.toggle('off', !on));
+    slider(fs, 'Direction', g, 'direction', 0, 360, 1, degFmt);
+    slider(fs, 'Density', g, 'density', 1, 100, 0.5, v => `${v} / unit`);
+    slider(fs, 'Taper out below', g, 'fade', 0, 5, 0.05, v => (v ? `${v.toFixed(2)} px` : 'off'));
+  });
+  const gridButtons = el('div', panel, { className: 'row' });
+  const spread = el('button', gridButtons, { type: 'button', textContent: 'Spread directions evenly' });
+  gridButtons.append(' ');
+  const optimize = el('button', gridButtons, { type: 'button', textContent: 'Minimize moiré' });
+  const optimizeInfo = el('div', panel, { className: 'hint' });
+  spread.addEventListener('click', () => {
+    const base = S.grids[0].direction;
+    S.grids.forEach((g, i) => { g.direction = (base + i * 60) % 360; });
+    syncAll();
+  });
+  optimize.addEventListener('click', () => minimizeMoire(optimizeInfo));
+  slider(panel, 'Line width', S, 'lineWidth', 0.5, 24, 0.1, pxFmt);
+  checkbox(el('div', panel, { className: 'row' }), 'Color-code grid lines', S, 'colorCode');
+  slider(panel, 'Threshold to black', S, 'black', 0.05, 1, 0.01, v => (v < 1 ? `${Math.round(v * 100)}% of darkest` : 'off'));
+  slider(panel, 'Stipple feather around black', S, 'feather', 0, 1, 0.01, v => (v ? `${Math.round(v * 100)}% spread` : 'off'));
+  slider(panel, 'Stipple size', S, 'dot', 0.5, 8, 0.1, pxFmt);
+  slider(panel, 'Noise', S, 'noise', 0, 1, 0.01, pctFmt);
+  checkbox(el('div', panel, { className: 'row' }), 'Line width follows light (darker = thicker)', S, 'widthByLight');
+  slider(panel, 'Photo underneath', S, 'underlay', 0, 1, 0.01, pctFmt);
+  const toneSet = el('fieldset', panel);
+  toneSet.style.setProperty('--c', '#444');
+  el('legend', toneSet, { textContent: 'Tone' });
+  slider(toneSet, 'Black point', S, 'blackPoint', 0, 1, 0.01, v => `${Math.round(v * 100)}%`);
+  slider(toneSet, 'White point', S, 'whitePoint', 0, 1, 0.01, v => `${Math.round(v * 100)}%`);
+  slider(toneSet, 'Midtones (above 1 darker)', S, 'gamma', 0.3, 3, 0.05, v => v.toFixed(2));
+  slider(toneSet, 'Fill light', S, 'fill', 0, 0.9, 0.01, pctFmt);
+  slider(toneSet, 'Smoothing', S, 'toneBlur', 0, 8, 0.1, pxFmt, analyse);
+  const edgeSet = el('fieldset', panel);
+  edgeSet.style.setProperty('--c', '#444');
+  el('legend', edgeSet, { textContent: 'Edge lines' });
+  slider(edgeSet, 'Amount', S, 'edges', 0, 1, 0.01, pctFmt);
+  slider(edgeSet, 'Scale', S, 'edgeScale', 0.5, 8, 0.1, pxFmt, analyse);
+  const buttons = el('div', panel, { className: 'row' });
+  const save = el('button', buttons, { type: 'button', textContent: 'Save' });
+  buttons.append(' ');
+  const copy = el('button', buttons, { type: 'button', textContent: 'Copy as JSON' });
+  buttons.append(' ');
+  const reset = el('button', buttons, { type: 'button', textContent: 'Reset' });
+  buttons.append(' ');
+  const svg = el('button', buttons, { type: 'button', textContent: 'Save SVG' });
+  svg.addEventListener('click', () => { if (photo) saveSvgFile(captureLayers, svg); });
+  const note = el('div', panel, { className: 'hint' });
+  save.addEventListener('click', () => {
+    try {
+      localStorage.setItem(STORE_KEY, JSON.stringify(S));
+      note.textContent = 'Saved. This browser will open the photo with these settings.';
+    } catch { note.textContent = 'This browser blocked saving.'; }
+  });
+  copy.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(S, null, 2));
+      note.textContent = 'Settings copied to the clipboard.';
+    } catch { note.textContent = 'This browser blocked the clipboard.'; }
+  });
+  reset.addEventListener('click', () => {
+    adopt(structuredClone(DEFAULTS));
+    syncAll();
+    note.textContent = 'Back to the built-in settings. Save to keep them.';
+  });
+  el('div', panel, { className: 'hint', textContent: 'Tone comes from the photo\'s brightness, edge lines from the difference between two blurs of it. Drag to move, scroll to magnify, drop an image on the page to hatch another.' });
+  synced.forEach(sync => sync());
+}
+
+const drop = document.getElementById('drop'), openButton = document.getElementById('open');
+const dropError = drop.querySelector('.error');
+async function openFile(file) {
+  if (!file) return;
+  dropError.textContent = '';
+  if (!file.type.startsWith('image/')) { showDrop(`${file.name} is not an image.`); return; }
+  const url = URL.createObjectURL(file);
+  try {
+    await loadPhoto(url);
+    plane.visible = true;
+    drop.hidden = true;
+    openButton.hidden = false;
+  } catch {
+    showDrop(`This browser cannot read ${file.name}. Try a JPEG or PNG.`);
+  } finally { URL.revokeObjectURL(url); }
+}
+function showDrop(error) {
+  drop.hidden = false;
+  dropError.textContent = error;
+}
+for (const button of [drop.querySelector('button'), openButton]) button.addEventListener('click', () => fileInput.click());
+fileInput.addEventListener('change', () => { openFile(fileInput.files[0]); fileInput.value = ''; });
+// The prompt reappears over the current photo while a file is dragged across the page.
+addEventListener('dragover', e => { e.preventDefault(); document.body.classList.add('dragging'); });
+addEventListener('dragleave', e => { if (!e.relatedTarget) document.body.classList.remove('dragging'); });
+addEventListener('drop', e => {
+  e.preventDefault();
+  document.body.classList.remove('dragging');
+  openFile(e.dataTransfer.files[0]);
+});
+
+function render(target = null, { paper = PAPER } = {}) {
+  renderer.setRenderTarget(target);
+  // Offscreen targets skip the display conversion, so the paper is set as a raw value there.
+  renderer.setClearColor(target ? new THREE.Color().setRGB((paper >> 16 & 255) / 255, (paper >> 8 & 255) / 255, (paper & 255) / 255, THREE.LinearSRGBColorSpace) : paper, 1);
+  renderer.render(scene, camera);
+  renderer.setRenderTarget(null);
+}
+
+// Drag moves the photo, scroll magnifies.
+let last = null;
+renderer.domElement.style.cursor = 'grab';
+renderer.domElement.addEventListener('pointerdown', e => {
+  if (e.button !== 0 && e.button !== 1) return;
+  e.preventDefault();
+  last = { x: e.clientX, y: e.clientY };
+  renderer.domElement.setPointerCapture(e.pointerId);
+});
+renderer.domElement.addEventListener('pointermove', e => {
+  if (!last) return;
+  const perPx = 2 / innerHeight / camera.zoom;
+  camera.position.x -= (e.clientX - last.x) * perPx;
+  camera.position.y += (e.clientY - last.y) * perPx;
+  last.x = e.clientX;
+  last.y = e.clientY;
+  dirty = true;
+});
+addEventListener('pointerup', () => { last = null; });
+renderer.domElement.addEventListener('wheel', e => {
+  e.preventDefault();
+  userZoom = THREE.MathUtils.clamp(userZoom * Math.exp(-e.deltaY * 0.001), 0.4, 6);
+  applySettings();
+}, { passive: false });
+
+const MARGIN = 0.95;
+function fitView() {
+  const aspect = innerWidth / innerHeight;
+  Object.assign(camera, { left: -aspect, right: aspect });
+  fitZoom = MARGIN * Math.min(1, aspect / plane.scale.x);
+  applySettings();
+}
+addEventListener('resize', () => {
+  renderer.setSize(innerWidth, innerHeight);
+  fitView();
+});
+
+// ---- SVG export: the ink is traced into vector paths, the photo underneath sits as an image ----
+const INK_LUM = 0.067, INK_THRESHOLD = 0.4;
+const SIMPLIFY = 0.15;
+
+// Marching squares over the ink coverage, joining segments into closed loops (even-odd filled).
+function traceInk(rgba, w, h, scale) {
+  const W = w + 2, H = h + 2, T = INK_THRESHOLD;
+  const f = new Float32Array(W * H);
+  for (let y = 0; y < h; y++) {
+    const row = (h - 1 - y) * w * 4;
+    for (let x = 0; x < w; x++) f[(y + 1) * W + x + 1] = Math.min(Math.max((1 - rgba[row + x * 4] / 255) / (1 - INK_LUM), 0), 1);
+  }
+  const na = new Int32Array(W * H * 2).fill(-1), nb = new Int32Array(W * H * 2).fill(-1);
+  const link = (p, q) => {
+    if (na[p] < 0) na[p] = q; else nb[p] = q;
+    if (na[q] < 0) na[q] = p; else nb[q] = p;
+  };
+  for (let y = 0; y < H - 1; y++) {
+    for (let x = 0; x < W - 1; x++) {
+      const i = y * W + x;
+      const tl = f[i], tr = f[i + 1], br = f[i + W + 1], bl = f[i + W];
+      const code = (tl >= T ? 1 : 0) | (tr >= T ? 2 : 0) | (br >= T ? 4 : 0) | (bl >= T ? 8 : 0);
+      if (code === 0 || code === 15) continue;
+      const top = 2 * i, bottom = 2 * (i + W), left = 2 * i + 1, right = 2 * (i + 1) + 1;
+      const centre = (tl + tr + br + bl) / 4 >= T;
+      switch (code) {
+        case 1: case 14: link(left, top); break;
+        case 2: case 13: link(top, right); break;
+        case 3: case 12: link(left, right); break;
+        case 4: case 11: link(right, bottom); break;
+        case 6: case 9: link(top, bottom); break;
+        case 7: case 8: link(left, bottom); break;
+        case 5: if (centre) { link(left, bottom); link(top, right); } else { link(left, top); link(right, bottom); } break;
+        case 10: if (centre) { link(left, top); link(right, bottom); } else { link(top, right); link(left, bottom); } break;
+      }
+    }
+  }
+  const seen = new Uint8Array(na.length), xs = [], ys = [], keep = [], stack = [], out = [];
+  const place = id => {
+    const e = id >> 1, x = e % W, y = (e - x) / W;
+    if (id & 1) { xs.push(x - 0.5); ys.push(y + (T - f[e]) / (f[e + W] - f[e]) - 0.5); }
+    else { xs.push(x + (T - f[e]) / (f[e + 1] - f[e]) - 0.5); ys.push(y - 0.5); }
+  };
+  const num = v => Math.round(v / scale * 100) / 100;
+  for (let start = 0; start < na.length; start++) {
+    if (na[start] < 0 || seen[start]) continue;
+    xs.length = ys.length = 0;
+    for (let prev = -1, cur = start; ;) {
+      seen[cur] = 1;
+      place(cur);
+      const next = na[cur] === prev ? nb[cur] : na[cur];
+      prev = cur; cur = next;
+      if (cur === start) break;
+    }
+    xs.push(xs[0]); ys.push(ys[0]);
+    // Douglas-Peucker on the loop, which is closed by repeating its first point.
+    const n = xs.length;
+    keep.length = 0; keep.length = n; keep[0] = keep[n - 1] = 1;
+    stack.length = 0; stack.push(0, n - 1);
+    while (stack.length) {
+      const b = stack.pop(), a = stack.pop();
+      const dx = xs[b] - xs[a], dy = ys[b] - ys[a], len = Math.hypot(dx, dy);
+      let far = -1, farD = SIMPLIFY;
+      for (let k = a + 1; k < b; k++) {
+        const d = len ? Math.abs(dx * (ys[k] - ys[a]) - dy * (xs[k] - xs[a])) / len : Math.hypot(xs[k] - xs[a], ys[k] - ys[a]);
+        if (d > farD) { far = k; farD = d; }
+      }
+      if (far >= 0) { keep[far] = 1; stack.push(a, far, far, b); }
+    }
+    let kept = 0;
+    for (let k = 0; k < n - 1; k++) if (keep[k]) kept++;
+    if (kept < 3) continue;
+    let d = '';
+    for (let k = 0; k < n - 1; k++) if (keep[k]) d += `${d ? ' ' : 'M'}${num(xs[k])} ${num(ys[k])}`;
+    out.push(d + 'Z');
+  }
+  return out.join('');
+}
+
+function pixelsToPng(rgba, w, h) {
+  const canvas = Object.assign(document.createElement('canvas'), { width: w, height: h });
+  const data = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) data.set(rgba.subarray((h - 1 - y) * w * 4, (h - y) * w * 4), y * w * 4);
+  canvas.getContext('2d').putImageData(new ImageData(data, w, h), 0, 0);
+  return canvas.toDataURL('image/png');
+}
+
+function buildSvg({ w, h, ratio, ink, color }) {
+  const cw = Math.round(w / ratio * 100) / 100, ch = Math.round(h / ratio * 100) / 100;
+  return `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${cw}" height="${ch}" viewBox="0 0 ${cw} ${ch}">`
+    + `<rect width="${cw}" height="${ch}" fill="#fafafa"/>`
+    + (color ? `<image width="${cw}" height="${ch}" xlink:href="${pixelsToPng(color, w, h)}"/>` : '')
+    + `<path fill="#111" fill-rule="evenodd" d="${traceInk(ink, w, h, ratio)}"/></svg>`;
+}
+
+function saveSvgFile(capture, button) {
+  const label = button.textContent;
+  button.disabled = true; button.textContent = 'Saving…';
+  setTimeout(() => {
+    try {
+      const url = URL.createObjectURL(new Blob([buildSvg(capture())], { type: 'image/svg+xml' }));
+      Object.assign(document.createElement('a'), { href: url, download: 'crosshatch.svg' }).click();
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
+    } finally { button.disabled = false; button.textContent = label; }
+  }, 30);
+}
+
+// Draws the view twice offscreen: ink only on white, then the photo underneath with no ink.
+function captureLayers() {
+  const size = renderer.getDrawingBufferSize(new THREE.Vector2());
+  const w = size.x, h = size.y;
+  const target = new THREE.WebGLRenderTarget(w, h, { samples: 4 });
+  const read = () => {
+    const buf = new Uint8Array(w * h * 4);
+    renderer.readRenderTargetPixels(target, 0, 0, w, h, buf);
+    return buf;
+  };
+  let ink, color = null;
+  try {
+    uniforms.uUnderlay.value = 0;
+    uniforms.uColorCode.value = false;
+    render(target, { paper: 0xffffff });
+    ink = read();
+    if (S.underlay > 0) {
+      uniforms.uUnderlay.value = S.underlay;
+      uniforms.uOn.value.fill(0);
+      uniforms.uFeather.value = 0;
+      uniforms.uBlack.value = 1;
+      uniforms.uEdge.value = 0;
+      render(target);
+      color = read();
+    }
+  } finally {
+    target.dispose();
+    applySettings();
+  }
+  return { w, h, ratio: renderer.getPixelRatio(), ink, color };
+}
+
+renderer.setAnimationLoop(() => {
+  if (!dirty) return;
+  dirty = false;
+  render();
+});
+</script>
+</body>
+</html>
