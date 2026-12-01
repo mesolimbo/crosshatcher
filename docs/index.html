@@ -58,6 +58,7 @@ const DEFAULTS = {
   outer: 6.2,         // outline where the scene meets the paper
   inner: 0.7,         // inner lines, nearest
   innerFar: 0.5,      // inner lines, farthest
+  smoothOutline: true, // outlines at twice the screen resolution, averaged down
   lightTurn: 0,       // degrees around the factory; 0 shines in through the open front, negative from the left
   lightHeight: 38,    // degrees above the floor
   shadow: 0.9,        // how much light a cast shadow removes
@@ -354,7 +355,7 @@ const outlineMaterial = new THREE.ShaderMaterial({
     uInnerFar: { value: 0.5 },
     uDepthRange: { value: new THREE.Vector2(CAMERA_Z - SCENE_RADIUS, CAMERA_Z + SCENE_RADIUS) },
   },
-  transparent: true, depthTest: false, depthWrite: false,
+  blending: THREE.NoBlending, depthTest: false, depthWrite: false,
   vertexShader: /* glsl */`
     varying vec2 vUv;
     void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`,
@@ -405,6 +406,25 @@ outlineQuad.frustumCulled = false;
 outlineScene.add(outlineQuad);
 const outlineCamera = new THREE.Camera();
 
+// Smooth outline edges: the surface buffer and the outlines are computed at twice the screen
+// resolution, then averaged down by the linear filter when drawn to the screen.
+const outlineTarget = new THREE.WebGLRenderTarget(1, 1, {
+  minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, depthBuffer: false,
+});
+const blitScene = new THREE.Scene();
+const blitQuad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.ShaderMaterial({
+  uniforms: { uTex: { value: outlineTarget.texture } },
+  transparent: true, depthTest: false, depthWrite: false,
+  vertexShader: outlineMaterial.vertexShader,
+  fragmentShader: /* glsl */`
+    uniform sampler2D uTex;
+    varying vec2 vUv;
+    void main() { gl_FragColor = texture2D(uTex, vUv); }`,
+}));
+blitQuad.frustumCulled = false;
+blitScene.add(blitQuad);
+const MAX_SMOOTH_PIXELS = 24e6; // above this the doubled buffers cost too much memory
+
 // Pixel-sized settings scale with zoom, so zooming acts like moving the paper closer.
 let userZoom = 1, fitZoom = 1; // fitZoom makes the scene fill the window; userZoom is the scroll wheel on top
 function applySettings() {
@@ -412,7 +432,12 @@ function applySettings() {
   camera.updateProjectionMatrix();
   const px = renderer.getPixelRatio();
   const size = renderer.getDrawingBufferSize(new THREE.Vector2());
-  if (gBuffer.width !== size.x || gBuffer.height !== size.y) gBuffer.setSize(size.x, size.y);
+  const scale = S.smoothOutline && size.x * size.y * 4 <= MAX_SMOOTH_PIXELS ? 2 : 1;
+  if (gBuffer.width !== size.x * scale || gBuffer.height !== size.y * scale) {
+    gBuffer.setSize(size.x * scale, size.y * scale);
+    outlineTarget.setSize(size.x * scale, size.y * scale);
+  }
+  // Tap offsets stay in screen pixels whatever the buffer scale.
   outlineMaterial.uniforms.uTexel.value.set(1 / size.x, 1 / size.y);
   const pxPerUnit = size.y / (2 * HALF_H); // device pixels per world unit at zoom 1
   let bare = 1;
@@ -565,6 +590,7 @@ function minimizeMoire(info) {
   slider(panel, 'Outer outline', S, 'outer', 0, 8, 0.1, pxFmt);
   slider(panel, 'Inner lines (nearest)', S, 'inner', 0, 5, 0.1, pxFmt);
   slider(panel, 'Inner lines (farthest)', S, 'innerFar', 0, 5, 0.1, pxFmt);
+  checkbox(el('div', panel, { className: 'row' }), 'Smooth outline edges', S, 'smoothOutline');
   const lightSet = el('fieldset', panel);
   lightSet.style.setProperty('--c', '#444');
   el('legend', lightSet, { textContent: 'Light' });
@@ -1048,8 +1074,11 @@ function render() {
   renderer.setClearColor(PAPER, 1);
   renderer.render(scene, camera);
 
-  renderer.autoClear = false;
+  renderer.setRenderTarget(outlineTarget);
   renderer.render(outlineScene, outlineCamera);
+  renderer.setRenderTarget(null);
+  renderer.autoClear = false;
+  renderer.render(blitScene, outlineCamera);
   renderer.autoClear = true;
 }
 
