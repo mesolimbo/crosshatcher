@@ -1,10 +1,15 @@
 PORT ?= 8765
 PIDFILE := .server.pid
 
-.PHONY: serve stop status
+.PHONY: help serve stop status
+
+.DEFAULT_GOAL := help
+
+help: ## Show this help
+	@awk 'BEGIN {FS = ":.*## "} /^[a-z]+:.*## / {printf "  make %-8s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
 # Reuses a running server instead of starting another on the same port.
-serve:
+serve: ## Start the local server (PORT=8765)
 	@if [ -f $(PIDFILE) ] && kill -0 $$(cat $(PIDFILE)) 2>/dev/null; then \
 		echo "Already running at http://localhost:$(PORT) (pid $$(cat $(PIDFILE)))"; \
 	elif lsof -ti tcp:$(PORT) >/dev/null 2>&1; then \
@@ -14,14 +19,14 @@ serve:
 		echo "Serving at http://localhost:$(PORT) (pid $$(cat $(PIDFILE)))"; \
 	fi
 
-stop:
+stop: ## Stop the local server
 	@if [ -f $(PIDFILE) ] && kill $$(cat $(PIDFILE)) 2>/dev/null; then \
 		echo "Stopped"; \
 	else \
 		echo "Not running"; \
 	fi; rm -f $(PIDFILE)
 
-status:
+status: ## Show whether the server is running
 	@if [ -f $(PIDFILE) ] && kill -0 $$(cat $(PIDFILE)) 2>/dev/null; then \
 		echo "Running at http://localhost:$(PORT) (pid $$(cat $(PIDFILE)))"; \
 	else \
