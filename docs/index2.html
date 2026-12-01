@@ -40,7 +40,7 @@
         <option value="4">Cube − sphere</option>
         <option value="5">Sphere − cube</option>
         <option value="6">Stanford bunny</option>
-        <option value="7">Claude avatar (animated)</option>
+        <option value="7" selected>Claude avatar (animated)</option>
       </select>
     </div>
     <div class="row" id="radiusRow">
@@ -56,10 +56,10 @@
   <div class="hint" id="optimizeInfo"></div>
   <div class="row">
     <label for="width">Line width <span id="widthVal"></span></label>
-    <input id="width" type="range" min="0.5" max="24" step="0.1" value="1.6">
+    <input id="width" type="range" min="0.5" max="24" step="0.1" value="6.4">
   </div>
   <div class="row">
-    <label><span><input id="colorCode" type="checkbox" checked> Color-code grid lines</span></label>
+    <label><span><input id="colorCode" type="checkbox"> Color-code grid lines</span></label>
   </div>
   <div class="row">
     <label for="black">Threshold to black <span id="blackVal"></span></label>
@@ -67,18 +67,18 @@
   </div>
   <div class="row">
     <label for="feather">Stipple feather around black <span id="featherVal"></span></label>
-    <input id="feather" type="range" min="0" max="1" step="0.01" value="0">
+    <input id="feather" type="range" min="0" max="1" step="0.01" value="0.61">
   </div>
   <div class="row">
     <label for="dot">Stipple size <span id="dotVal"></span></label>
-    <input id="dot" type="range" min="0.5" max="8" step="0.1" value="2.2">
+    <input id="dot" type="range" min="0.5" max="8" step="0.1" value="4.7">
   </div>
   <div class="row">
     <label for="noise">Noise <span id="noiseVal"></span></label>
-    <input id="noise" type="range" min="0" max="1" step="0.01" value="0">
+    <input id="noise" type="range" min="0" max="1" step="0.01" value="1">
   </div>
   <div class="row">
-    <label><span><input id="widthByLight" type="checkbox"> Line width follows light (darker = thicker)</span></label>
+    <label><span><input id="widthByLight" type="checkbox" checked> Line width follows light (darker = thicker)</span></label>
   </div>
   <div class="row">
     <label><span><input id="shading" type="checkbox" checked> Show 3D shading and color</span></label>
@@ -105,9 +105,9 @@ import * as THREE from 'three';
 
 const TUBES = [
   // Uneven spacing and unrelated densities keep the three line families from forming beat patterns.
-  { name: 'Grid A', color: '#d62828', direction: 135, density: 40 },
-  { name: 'Grid B', color: '#1f6fd1', direction: 204, density: 34 },
-  { name: 'Grid C', color: '#2a9d3f', direction: 253, density: 32.5 },
+  { name: 'Grid A', color: '#d62828', direction: 152, density: 68, fade: 1 },
+  { name: 'Grid B', color: '#1f6fd1', direction: 204, density: 34, fade: 2.1 },
+  { name: 'Grid C', color: '#2a9d3f', direction: 253, density: 32.5, fade: 2.15 },
 ];
 
 // Opaque drawing buffer: edge-coverage alpha must not make the canvas see-through.
@@ -453,6 +453,7 @@ let avatarAnim = null; // { bones, frames, duration, data }
   avatar.bind(new THREE.Skeleton(bones, bones.map(() => new THREE.Matrix4())), new THREE.Matrix4());
   avatarAnim = { bones, frames: h.frames, duration: h.duration, data };
   poseAvatar(0);
+  update(); // shows the avatar if it is the chosen shape
   invalidate();
 })();
 
@@ -570,7 +571,7 @@ const sets = TUBES.map(t => {
     <legend><label><input data-key="on" type="checkbox" checked> ${t.name}</label></legend>
     ${slider('direction', 'Direction', 0, 360, 1, t.direction)}
     ${slider('density', 'Density', 1, 100, 0.5, t.density)}
-    ${slider('fade', 'Taper out below', 0, 5, 0.05, 0)}`;
+    ${slider('fade', 'Taper out below', 0, 5, 0.05, t.fade)}`;
   document.getElementById('grids').appendChild(fs);
   return fs;
 });
@@ -603,7 +604,7 @@ function update() {
     avatarStart = performance.now();
     model.rotation.set(0.12, -0.45, 0); // turn it to face the viewer
   }
-  avatar.visible = shape === 7;
+  avatar.visible = shape === 7 && !!avatarAnim; // not drawable until its skeleton has loaded
   document.getElementById('radiusRow').classList.toggle('off', shape === 0 || shape >= 6);
   document.getElementById('radiusVal').textContent = r.toFixed(2);
 
