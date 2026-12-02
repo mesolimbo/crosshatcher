@@ -9,7 +9,7 @@ type = "add-on"
 website = "https://github.com/mesolimbo/crosshatcher"
 tags = ["Render", "Compositing"]
 blender_version_min = "5.1.0"
-license = ["SPDX:Apache-2.0"]
+license = ["SPDX:GPL-3.0-or-later"]
 
 [permissions]
 files = "Read render passes and write hatched images"

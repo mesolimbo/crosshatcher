@@ -60,7 +60,7 @@ Then open `http://localhost:8765/docs/` pages, for example `http://localhost:876
 
 ## License
 
-Apache License 2.0. See [LICENSE](LICENSE). The embedded models keep their own terms (see Credits).
+The web demos are under the Apache License 2.0. See [LICENSE](LICENSE). The Blender add-on in `addon/crosshatch` is under the GNU General Public License v3.0 or later, which the Blender Extensions platform requires. See [addon/crosshatch/LICENSE](addon/crosshatch/LICENSE). The embedded models keep their own terms (see Credits).
 
 ## Credits
 
