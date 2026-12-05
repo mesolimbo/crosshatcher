@@ -10,8 +10,12 @@ It needs Blender 5.1 or later and works with Cycles and EEVEE. In Blender's inte
 
 ## Install
 
-1. Build the package from this repository with `make addon`. It writes `dist/crosshatch-0.1.1.zip`. If Blender is not at `/Applications/Blender.app`, add `BLENDER=path/to/blender`.
-2. In Blender, open Edit > Preferences > Get Extensions, open the menu at the top right and choose Install from Disk, then pick the zip. Dragging the zip onto a Blender window also works.
+In Blender, open Edit > Preferences > Get Extensions, search for Crosshatch and press Install. The add-on's page is [extensions.blender.org/add-ons/crosshatch](https://extensions.blender.org/add-ons/crosshatch/).
+
+To install from this repository instead:
+
+1. Build the package with `make addon`. It writes `dist/crosshatch-0.1.1.zip`. If Blender is not at `/Applications/Blender.app`, add `BLENDER=path/to/blender`.
+2. In Get Extensions, open the menu at the top right and choose Install from Disk, then pick the zip. Dragging the zip onto a Blender window also works.
 
 ## Hatch a render
 
