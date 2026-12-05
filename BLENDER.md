@@ -10,7 +10,7 @@ It needs Blender 5.1 or later and works with Cycles and EEVEE. In Blender's inte
 
 ## Install
 
-1. Build the package from this repository with `make addon`. It writes `dist/crosshatch-0.1.0.zip`. If Blender is not at `/Applications/Blender.app`, add `BLENDER=path/to/blender`.
+1. Build the package from this repository with `make addon`. It writes `dist/crosshatch-0.1.1.zip`. If Blender is not at `/Applications/Blender.app`, add `BLENDER=path/to/blender`.
 2. In Blender, open Edit > Preferences > Get Extensions, open the menu at the top right and choose Install from Disk, then pick the zip. Dragging the zip onto a Blender window also works.
 
 ## Hatch a render
@@ -18,8 +18,8 @@ It needs Blender 5.1 or later and works with Cycles and EEVEE. In Blender's inte
 ![The Crosshatch tab in the Image Editor sidebar](docs/img/blender-panel.png)
 
 1. Open the Crosshatch tab in the Image Editor sidebar (press N if the sidebar is hidden). The same panel is under Render properties.
-2. Press Hatch Render. It hatches the last render into an image named Crosshatch, shown in the Image Editor. If the scene has not been rendered yet, or its render lacks the passes hatching reads (Z, Normal, Diffuse Light and Cryptomatte Object), it turns those passes on, renders, and hatches when the render finishes.
-3. Adjust the settings. With Live Update on, the image redraws as you change them. Turn on After Render to hatch every new render automatically, for instance while you reframe the scene.
+2. Press Hatch Render. It hatches the last render into an image named Crosshatch, shown in the Image Editor. If the scene has not been rendered yet, or its render lacks the passes hatching reads (Z, Normal, Diffuse Light and Cryptomatte Object), it turns those passes on, renders, then hatches. While it works, the panel shows its progress in place of the button.
+3. Adjust the settings. With Live Update on, the image redraws as you change them. Live Update needs a GPU; without one, press Hatch Render again to redraw. After a new render, press Hatch Render to hatch it.
 4. Save the result with Image > Save As.
 
 ## Settings
@@ -35,7 +35,7 @@ Render Underneath at 75% lets the scene's colours show through the ink:
 
 Sizes are in pixels for a render 1080 pixels tall and scale with the resolution, so a 50% preview render looks like the final one, smaller.
 
-Settings belong to the scene and are saved with the .blend file. They are also autosaved as you change them: a scene or file that has not used Crosshatch yet starts from the last settings you used. Reset returns to the built-in settings. Copy as JSON and Paste JSON move settings between Blender and the web demos' settings panels (open a demo with `?admin=true` to show its panel).
+Settings belong to the scene and are saved with the .blend file. Save as Default stores them in the extension's user folder, and Load Default brings them into any scene or file. Reset returns to the built-in settings. Copy as JSON and Paste JSON move settings between Blender and the web demos' settings panels (open a demo with `?admin=true` to show its panel).
 
 ## Animations
 

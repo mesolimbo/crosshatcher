@@ -1,10 +1,12 @@
 """Crosshatch: engraving-style hatching, stipples and outlines drawn from a render's passes."""
 
+import contextlib
 import json
 import os
 import time
 
 import bpy
+import bpy.utils.previews
 import numpy as np
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, PointerProperty, StringProperty, CollectionProperty
 from bpy.types import Operator, Panel, PropertyGroup
@@ -18,9 +20,7 @@ GRID_NAMES = ('Grid A', 'Grid B', 'Grid C')
 # The last render's passes, kept so slider changes redraw without reading the files again. renderer holds
 # them on the GPU; prep holds the CPU renderer's inputs when there is no GPU.
 _cache = {'frame': None, 'scene': None, 'renderer': None, 'prep': None}
-_frames_written = [False]
-_autosave = {'scene': None, 'loading': False}
-_pending = {'scene': None}  # a scene to hatch as soon as its render finishes
+_batch = [False]  # set while an operator changes many settings, so they redraw once
 _rendered = {'scene': None}  # the scene the Render Result belongs to; Blender shares one among all scenes
 PASS_KEYS = ('use_pass_z', 'use_pass_normal', 'use_pass_diffuse_direct', 'use_pass_diffuse_indirect',
              'use_pass_cryptomatte_object')
@@ -29,26 +29,33 @@ PASS_KEYS = ('use_pass_z', 'use_pass_normal', 'use_pass_diffuse_direct', 'use_pa
 # ---- Settings ----
 
 def _changed(self, context):
-    if _autosave['loading']:
+    if not _batch[0]:
+        live_update(context.scene)
+
+
+def live_update(scene):
+    """Redraws the hatching with the scene's current settings, when Live Update is on and the GPU can draw."""
+    if not (scene.crosshatch.live and _cache['frame'] is not None and _cache['scene'] == scene.name):
         return
-    s = context.scene.crosshatch
-    _autosave['scene'] = context.scene.name
-    if not bpy.app.timers.is_registered(_save_settings):
-        bpy.app.timers.register(_save_settings, first_interval=0.5)
-    # A timer, not a redraw here, so the many updates one slider drag sends become one redraw per tick.
-    if s.live and _cache['frame'] is not None and _cache['scene'] == context.scene.name:
-        if not bpy.app.timers.is_registered(_live_update):
-            bpy.app.timers.register(_live_update, first_interval=0.0)
+    # The CPU fallback takes seconds, too slow to run on every step of a slider drag.
+    if _cache['renderer'] is None:
+        _cache['renderer'] = _gpu_renderer(_cache['frame'], quiet=True)
+        if _cache['renderer'] is None:
+            return
+    try:
+        show(draw(scene))
+    except Exception as e:
+        print(f"Crosshatch: {e}")
 
 
-def _live_update():
-    scene = bpy.data.scenes.get(_cache['scene'] or '')
-    if scene and _cache['frame'] is not None:
-        try:
-            show(draw(scene))
-        except Exception as e:  # a bad setting must not kill the timer silently
-            print(f"Crosshatch: {e}")
-    return None
+@contextlib.contextmanager
+def batch(scene):
+    _batch[0] = True
+    try:
+        yield
+    finally:
+        _batch[0] = False
+    live_update(scene)
 
 
 def _grid_class(index, d):
@@ -106,16 +113,11 @@ class CROSSHATCH_PG_settings(PropertyGroup):
         'underlay': _factor("Render Underneath", D.underlay, "How much of the rendered image shows under the ink"),
         'scale': FloatProperty(name="Scale", description="Multiplies every size: line spacing, widths, stipples",
                                default=D.scale, min=0.1, soft_max=4, step=5, update=_changed),
-        'live': BoolProperty(name="Live Update", description="Redraw the hatching as settings change",
-                             default=True, update=_changed),
-        'auto_still': BoolProperty(name="Hatch After Each Render",
-                                   description="Hatch every still render as soon as it finishes", default=False,
-                                   update=_changed),
+        'live': BoolProperty(name="Live Update", description="Redraw the hatching as settings change. Needs "
+                             "a GPU", default=True, update=_changed),
         'auto_frames': BoolProperty(name="Hatch Animation Frames", description="As each frame is saved, write a "
                                     "hatched PNG beside it. Needs the output format set to OpenEXR MultiLayer",
-                                    default=False, update=_changed),
-        # Set once the scene has taken the autosaved settings, so its own settings win from then on.
-        'adopted': BoolProperty(default=False, options={'HIDDEN'}),
+                                    default=False),
     }
 
 
@@ -136,7 +138,7 @@ WEB_KEYS = {'lineWidth': 'line_width', 'widthByLight': 'width_by_light', 'colorC
             'black': 'black', 'feather': 'feather', 'dot': 'dot', 'noise': 'noise', 'outer': 'outer',
             'inner': 'inner', 'innerFar': 'inner_far', 'fill': 'fill', 'toneSource': 'tone_source',
             'exposure': 'exposure', 'smooth': 'smooth', 'underlay': 'underlay', 'scale': 'scale'}
-SWITCH_KEYS = {'liveUpdate': 'live', 'hatchAfterRender': 'auto_still', 'hatchFrames': 'auto_frames'}
+SWITCH_KEYS = {'liveUpdate': 'live', 'hatchFrames': 'auto_frames'}
 
 
 def settings_dict(s, switches=False):
@@ -165,47 +167,12 @@ def load_dict(s, data, switches=False):
 
 
 def settings_path():
-    """The autosave file, in the extension's own folder of the Blender user configuration."""
+    """The saved defaults, in the extension's own folder of the Blender user configuration."""
     try:
         folder = bpy.utils.extension_path_user(__package__, create=True)
     except ValueError:  # loaded as a plain add-on, not an installed extension
         folder = bpy.utils.user_resource('CONFIG', path="crosshatch", create=True)
     return os.path.join(folder, "settings.json")
-
-
-def _save_settings():
-    scene = bpy.data.scenes.get(_autosave['scene'] or '')
-    if scene:
-        try:
-            with open(settings_path(), 'w') as f:
-                json.dump(settings_dict(scene.crosshatch, switches=True), f, indent=2)
-        except OSError as e:
-            print(f"Crosshatch: could not autosave settings: {e}")
-    return None
-
-
-def adopt(scene):
-    """Gives a scene that has never used Crosshatch the autosaved settings, or, with no autosave yet,
-    makes its settings the autosave."""
-    s = scene.crosshatch
-    if s.adopted:
-        return
-    path = settings_path()
-    try:
-        with open(path) as f:
-            data = json.load(f)
-    except (OSError, ValueError):
-        data = None
-    _autosave['loading'] = True
-    try:
-        if data:
-            load_dict(s, data, switches=True)
-        s.adopted = True
-    finally:
-        _autosave['loading'] = False
-    if not data:
-        _autosave['scene'] = scene.name
-        _save_settings()
 
 
 def apply_settings(s, src):
@@ -253,11 +220,23 @@ def _gpu_renderer(frame, quiet=False):
         return None
 
 
-def show(rgba):
-    """Puts the hatched pixels (bottom row first) into the Crosshatch image and shows it in an Image Editor."""
+def _image_editors():
+    return [a.spaces.active for win in bpy.context.window_manager.windows for a in win.screen.areas
+            if a.type == 'IMAGE_EDITOR']
+
+
+def show(rgba, focus=False):
+    """Puts the hatched pixels (bottom row first) into the Crosshatch image and shows it in an Image Editor.
+    With focus, switches an editor to it even when another already shows it, opening the render view if no
+    Image Editor is open."""
     h, w = rgba.shape[:2]
-    editors = [a.spaces.active for win in bpy.context.window_manager.windows for a in win.screen.areas
-               if a.type == 'IMAGE_EDITOR']
+    editors = _image_editors()
+    if focus and not editors and not bpy.app.background:
+        try:
+            bpy.ops.render.view_show('INVOKE_DEFAULT')
+        except RuntimeError as e:
+            print(f"Crosshatch: could not open the render view: {e}")
+        editors = _image_editors()
     img = bpy.data.images.get(IMAGE_NAME)
     showing = [e for e in editors if img is not None and e.image == img]
     # Start afresh rather than resize: once saved, an image is tied to its file, and resizing reloads it
@@ -270,8 +249,10 @@ def show(rgba):
             e.image = img
     img.pixels.foreach_set(rgba.ravel())
     img.update()
-    if editors and not any(e.image == img for e in editors):
-        target = next((e for e in editors if e.image and e.image.type == 'RENDER_RESULT'), editors[0])
+    if editors and (focus or not any(e.image == img for e in editors)):
+        area = bpy.context.area
+        here = area.spaces.active if area and area.type == 'IMAGE_EDITOR' else None
+        target = here or next((e for e in editors if e.image and e.image.type == 'RENDER_RESULT'), editors[0])
         target.image = img
     for win in bpy.context.window_manager.windows:
         for a in win.screen.areas:
@@ -315,7 +296,7 @@ def hatch_render_result(scene):
     frame = passes.frame_from_layers(layers, view_layer=view_layer.name if view_layer else None, display=display,
                                      need_ids=True, **passes.camera_info(scene, w, h))
     _cache.update(frame=frame, scene=scene.name, renderer=_gpu_renderer(frame), prep=None)
-    return show(draw(scene))
+    return show(draw(scene), focus=True)
 
 
 def hatch_file(scene, path, out_path, settings=None):
@@ -331,49 +312,92 @@ def hatched_path(path):
     return os.path.splitext(path)[0] + "_hatched.png"
 
 
+_status = {'text': None, 'tick': 0}  # what a running Hatch Render shows in the panel in place of its button
+
+
+def _redraw_panels():
+    for win in bpy.context.window_manager.windows:
+        for a in win.screen.areas:
+            if a.type in {'IMAGE_EDITOR', 'PROPERTIES'}:
+                a.tag_redraw()
+
+
 class CROSSHATCH_OT_hatch_render(Operator):
     bl_idname = "crosshatch.hatch_render"
     bl_label = "Hatch Render"
-    bl_description = ("Hatch the last render into the Crosshatch image. If there is none yet, or it lacks the "
-                      "passes hatching reads, this turns them on and renders first")
+    bl_description = "Hatch the last render. Renders first if it lacks the passes hatching needs"
+
+    @classmethod
+    def poll(cls, context):
+        return _status['text'] is None
 
     def execute(self, context):
+        """From scripts: renders in the foreground if needed, then hatches, all before returning."""
         scene = context.scene
         t = time.monotonic()
-        adopt(scene)
         ensure_passes(scene)
-        if bpy.app.is_job_running('RENDER'):
-            _pending['scene'] = scene.name
-            self.report({'INFO'}, "Hatching when the current render finishes")
-            return {'FINISHED'}
         try:
-            hatch_render_result(scene)
-        except passes.MissingPasses:
-            _pending['scene'] = scene.name
             try:
-                bpy.ops.render.render('INVOKE_DEFAULT')
-            except RuntimeError:  # no window to render in, as from a script: render here, then hatch
-                _pending['scene'] = None
+                hatch_render_result(scene)
+            except passes.MissingPasses:
                 bpy.ops.render.render(scene=scene.name)
-                return self._hatch(scene, t)
-            self.report({'INFO'}, "Rendering with the passes hatching needs; it hatches when the render finishes")
-            return {'FINISHED'}
+                hatch_render_result(scene)
         except Exception as e:
             return self._failed(e)
-        self.report({'INFO'}, f"Hatched in {time.monotonic() - t:.1f} s; save it from the Image Editor")
-        return {'FINISHED'}
+        return self._done(t)
 
-    def _hatch(self, scene, t):
+    def invoke(self, context, event):
+        """From the button: shows progress in the panel and renders in the background when needed, keeping
+        Blender responsive."""
+        if bpy.app.is_job_running('RENDER'):
+            self.report({'WARNING'}, "A render is running; press Hatch Render when it finishes")
+            return {'CANCELLED'}
+        ensure_passes(context.scene)
+        self.scene, self.rendered, self.t = context.scene.name, False, time.monotonic()
+        _status.update(text="Hatching", tick=0)
+        _redraw_panels()
+        wm = context.window_manager
+        self.timer = wm.event_timer_add(0.3, window=context.window)
+        wm.modal_handler_add(self)
+        return {'RUNNING_MODAL'}
+
+    def modal(self, context, event):
+        if event.type != 'TIMER':
+            return {'PASS_THROUGH'}
+        _status['tick'] += 1
+        _redraw_panels()
+        if bpy.app.is_job_running('RENDER'):  # Blender's render window shows the render's own progress
+            return {'RUNNING_MODAL'}
+        scene = bpy.data.scenes.get(self.scene)
         try:
+            if scene is None:
+                raise passes.MissingPasses("The scene is gone")
             hatch_render_result(scene)
+        except passes.MissingPasses as e:
+            if self.rendered:
+                return self._finish(context, self._failed(f"{e}. Was the render cancelled?"))
+            self.rendered = True
+            _status['text'] = "Rendering"
+            bpy.ops.render.render('INVOKE_DEFAULT', scene=self.scene)
+            return {'RUNNING_MODAL'}
         except Exception as e:
-            return self._failed(e)
-        self.report({'INFO'}, f"Hatched in {time.monotonic() - t:.1f} s; save it from the Image Editor")
+            return self._finish(context, self._failed(e))
+        return self._finish(context, self._done(self.t))
+
+    def _finish(self, context, result):
+        context.window_manager.event_timer_remove(self.timer)
+        _status['text'] = None
+        _redraw_panels()
+        return result
+
+    def _done(self, t):
+        self.report({'INFO'}, f"Hatched in {time.monotonic() - t:.1f} s")
         return {'FINISHED'}
 
     def _failed(self, e):
-        import traceback
-        traceback.print_exc()
+        if isinstance(e, Exception):
+            import traceback
+            traceback.print_exception(e)
         self.report({'WARNING'}, f"Could not hatch: {e}")
         return {'CANCELLED'}
 
@@ -444,8 +468,9 @@ class CROSSHATCH_OT_spread(Operator):
 
     def execute(self, context):
         grids = grids_of(context.scene.crosshatch)
-        for i, g in enumerate(grids):
-            g.direction = (grids[0].direction + i * 60) % 360
+        with batch(context.scene):
+            for i, g in enumerate(grids):
+                g.direction = (grids[0].direction + i * 60) % 360
         return {'FINISHED'}
 
 
@@ -462,8 +487,9 @@ class CROSSHATCH_OT_minimize_moire(Operator):
             self.report({'WARNING'}, "Needs at least two grids turned on")
             return {'CANCELLED'}
         dirs, before, after = result
-        for g, d in zip([g for g in grids if g.on], dirs):
-            g.direction = d
+        with batch(context.scene):
+            for g, d in zip([g for g in grids if g.on], dirs):
+                g.direction = d
         self.report({'INFO'}, f"Moiré score {before:.2f} → {after:.2f} (lower is better)")
         return {'FINISHED'}
 
@@ -475,7 +501,45 @@ class CROSSHATCH_OT_reset(Operator):
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
-        apply_settings(context.scene.crosshatch, hatch.Settings())
+        with batch(context.scene):
+            apply_settings(context.scene.crosshatch, hatch.Settings())
+        return {'FINISHED'}
+
+
+class CROSSHATCH_OT_save_default(Operator):
+    bl_idname = "crosshatch.save_default"
+    bl_label = "Save as Default"
+    bl_description = "Save these settings to the extension's user folder, for Load Default in any scene or file"
+
+    def execute(self, context):
+        try:
+            with open(settings_path(), 'w') as f:
+                json.dump(settings_dict(context.scene.crosshatch, switches=True), f, indent=2)
+        except OSError as e:
+            self.report({'ERROR'}, f"Could not save: {e}")
+            return {'CANCELLED'}
+        self.report({'INFO'}, "Settings saved as default")
+        return {'FINISHED'}
+
+
+class CROSSHATCH_OT_load_default(Operator):
+    bl_idname = "crosshatch.load_default"
+    bl_label = "Load Default"
+    bl_description = "Load the settings saved with Save as Default"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        try:
+            with open(settings_path()) as f:
+                data = json.load(f)
+        except FileNotFoundError:
+            self.report({'WARNING'}, "No default saved yet")
+            return {'CANCELLED'}
+        except (OSError, ValueError) as e:
+            self.report({'ERROR'}, f"Could not load: {e}")
+            return {'CANCELLED'}
+        with batch(context.scene):
+            load_dict(context.scene.crosshatch, data, switches=True)
         return {'FINISHED'}
 
 
@@ -505,27 +569,56 @@ class CROSSHATCH_OT_paste_json(Operator):
         if not isinstance(data, dict):
             self.report({'ERROR'}, "The clipboard does not hold settings")
             return {'CANCELLED'}
-        for web in load_dict(context.scene.crosshatch, data):
+        with batch(context.scene):
+            skipped = load_dict(context.scene.crosshatch, data)
+        for web in skipped:
             self.report({'WARNING'}, f"Skipped {web}: {data[web]!r}")
         return {'FINISHED'}
 
 
 # ---- Interface ----
 
+_swatches = {'previews': None, 'icons': ()}  # each grid's Color-Code colour, as a square icon
+
+
+def _make_swatches():
+    previews = bpy.utils.previews.new()
+    icons = []
+    size, side = 16, 10
+    lo = (size - side) // 2
+    for i, color in enumerate(hatch.GRID_COLORS):
+        p = previews.new(f"grid_{i}")
+        p.icon_size = (size, size)
+        # Against the icon's left edge, so the square sits close to the grid's name.
+        px = np.zeros((size, size, 4), np.float32)
+        px[lo:lo + side, :side] = (*color, 1.0)
+        p.icon_pixels_float = px.ravel().tolist()
+        icons.append(p.icon_id)
+    _swatches.update(previews=previews, icons=tuple(icons))
+
+
 def draw_settings(layout, context):
     s = context.scene.crosshatch
     col = layout.column()
-    col.operator("crosshatch.hatch_render", icon='RENDER_RESULT')
-    row = col.row()
-    row.prop(s, "live")
-    row.prop(s, "auto_still", text="After Render")
+    if _status['text']:
+        box = col.box()
+        box.scale_y = 0.9
+        dots = "." * (_status['tick'] % 3 + 1)
+        box.label(text=f"{_status['text']}{dots:<3}", icon='TIME')
+    else:
+        col.operator("crosshatch.hatch_render", icon='RENDER_RESULT')
+    col.prop(s, "live")
 
     header, body = layout.panel("crosshatch_grids")
     header.label(text="Grids")
     if body:
-        for g, name in zip(grids_of(s), GRID_NAMES):
+        for g, name, swatch in zip(grids_of(s), GRID_NAMES, _swatches['icons']):
             box = body.box()
-            box.prop(g, "on", text=name)
+            row = box.row(align=True)
+            row.alignment = 'LEFT'
+            row.prop(g, "on", text=name)
+            if s.color_code:
+                row.label(icon_value=swatch)
             sub = box.column(align=True)
             sub.active = g.on
             sub.prop(g, "direction")
@@ -585,6 +678,9 @@ def draw_settings(layout, context):
         row = body.row(align=True)
         row.operator("crosshatch.copy_json", icon='COPYDOWN')
         row.operator("crosshatch.paste_json", icon='PASTEDOWN')
+        row = body.row(align=True)
+        row.operator("crosshatch.save_default", icon='FILE_TICK')
+        row.operator("crosshatch.load_default", icon='IMPORT')
         body.operator("crosshatch.reset", icon='LOOP_BACK')
 
 
@@ -613,39 +709,16 @@ class CROSSHATCH_PT_render(Panel):
 
 @bpy.app.handlers.persistent
 def _on_render_init(scene, *_):
-    _frames_written[0] = False
     _rendered['scene'] = scene.name
-    adopt(scene)
-    s = scene.crosshatch
-    # Passes turned on here still reach this render, so a render meant for hatching always has them.
-    if s.auto_still or s.auto_frames or _pending['scene'] == scene.name:
+    # Passes turned on here still reach this render, so frames meant for hatching always have them.
+    if scene.crosshatch.auto_frames:
         ensure_passes(scene)
-
-
-@bpy.app.handlers.persistent
-def _on_render_cancel(scene, *_):
-    if _pending['scene'] == scene.name:
-        _pending['scene'] = None
-
-
-@bpy.app.handlers.persistent
-def _on_load_post(*_):
-    for scene in bpy.data.scenes:
-        adopt(scene)
-
-
-@bpy.app.handlers.persistent
-def _on_depsgraph_update(scene, *_):
-    # Catches scenes made after loading, so the panel shows the autosaved settings before any render.
-    if not scene.crosshatch.adopted:
-        adopt(scene)
 
 
 @bpy.app.handlers.persistent
 def _on_render_write(scene, *_):
     """Hatches each saved frame. This can run on the render thread, so it reads the file Blender just wrote
     and touches no Blender data beyond reading settings."""
-    _frames_written[0] = True
     s = scene.crosshatch
     if not s.auto_frames or scene.render.image_settings.file_format != 'OPEN_EXR_MULTILAYER':
         return
@@ -656,54 +729,32 @@ def _on_render_write(scene, *_):
         print(f"Crosshatch: frame {scene.frame_current}: {e}")
 
 
-@bpy.app.handlers.persistent
-def _on_render_complete(scene, *_):
-    asked = _pending['scene'] == scene.name
-    if asked:
-        _pending['scene'] = None
-    if not (asked or scene.crosshatch.auto_still) or _frames_written[0] or bpy.app.background:
-        return
-    name = scene.name
-
-    # The render may finish on another thread; Blender data is only safe to change from a timer.
-    def run():
-        sc = bpy.data.scenes.get(name)
-        if sc:
-            try:
-                hatch_render_result(sc)
-            except Exception as e:
-                print(f"Crosshatch: {e}")
-    bpy.app.timers.register(run, first_interval=0.05)
-
-
-HANDLERS = ((bpy.app.handlers.render_init, _on_render_init), (bpy.app.handlers.render_write, _on_render_write),
-            (bpy.app.handlers.render_complete, _on_render_complete), (bpy.app.handlers.load_post, _on_load_post),
-            (bpy.app.handlers.depsgraph_update_post, _on_depsgraph_update),
-            (bpy.app.handlers.render_cancel, _on_render_cancel))
+HANDLERS = ((bpy.app.handlers.render_init, _on_render_init), (bpy.app.handlers.render_write, _on_render_write))
 CLASSES = (*GRID_CLASSES, CROSSHATCH_PG_settings, CROSSHATCH_OT_hatch_render, CROSSHATCH_OT_enable_passes,
            CROSSHATCH_OT_set_exr_output, CROSSHATCH_OT_hatch_files, CROSSHATCH_OT_spread,
-           CROSSHATCH_OT_minimize_moire, CROSSHATCH_OT_reset, CROSSHATCH_OT_copy_json, CROSSHATCH_OT_paste_json,
+           CROSSHATCH_OT_minimize_moire, CROSSHATCH_OT_reset, CROSSHATCH_OT_save_default,
+           CROSSHATCH_OT_load_default, CROSSHATCH_OT_copy_json, CROSSHATCH_OT_paste_json,
            CROSSHATCH_PT_image, CROSSHATCH_PT_render)
 
 
 def register():
+    _make_swatches()
     for cls in CLASSES:
         bpy.utils.register_class(cls)
     bpy.types.Scene.crosshatch = PointerProperty(type=CROSSHATCH_PG_settings)
     for handlers, fn in HANDLERS:
         handlers.append(fn)
-    # Scene data cannot change while add-ons register, so the open file's scenes adopt on the next tick.
-    bpy.app.timers.register(lambda: _on_load_post() and None, first_interval=0.0)
 
 
 def unregister():
     for handlers, fn in HANDLERS:
         if fn in handlers:
             handlers.remove(fn)
-    for timer in (_live_update, _save_settings):
-        if bpy.app.timers.is_registered(timer):
-            bpy.app.timers.unregister(timer)
     del bpy.types.Scene.crosshatch
     for cls in reversed(CLASSES):
         bpy.utils.unregister_class(cls)
     _cache.update(frame=None, scene=None, renderer=None, prep=None)
+    _status.update(text=None, tick=0)
+    if _swatches['previews']:
+        bpy.utils.previews.remove(_swatches['previews'])
+    _swatches.update(previews=None, icons=())
