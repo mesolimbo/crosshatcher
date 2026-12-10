@@ -1,6 +1,6 @@
 # Crosshatcher
 
-A real-time WebGL shader that renders 3D models as pen-and-ink engravings: crosshatched shading, stippled transitions, and hand-drawn outlines. Each page is a single self-contained HTML file built on [three.js](https://threejs.org).
+A real-time WebGL shader that renders 3D models as pen-and-ink engravings: crosshatched shading, stippled transitions, and hand-drawn outlines. Each page is a single self-contained HTML file built with [three.js](https://threejs.org).
 
 ![Claude avatar rendered with crosshatching](docs/img/hatching-default.png)
 
