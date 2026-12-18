@@ -7,15 +7,20 @@
 <style>
   html, body { margin: 0; height: 100%; background: #fafafa; font: 13px system-ui, sans-serif; color: #222; overflow: hidden; }
   #panel {
-    position: absolute; top: 12px; left: 12px; width: 260px; max-height: calc(100% - 24px); overflow-y: auto;
+    position: absolute; z-index: 1; top: 12px; left: 12px; width: 260px; max-height: calc(100% - 24px); overflow-y: auto;
     padding: 12px 14px; box-sizing: border-box;
-    background: rgba(255,255,255,.92); border: 1px solid #ddd; border-radius: 8px;
+    background: #fff; border: 1px solid #ddd; border-radius: 8px;
     box-shadow: 0 2px 8px rgba(0,0,0,.06);
   }
-  #panel h1 { font-size: 14px; margin: 0 0 8px; display: flex; justify-content: space-between; align-items: center; }
+  #panel h1 { font-size: 14px; margin: 0 0 8px; display: flex; gap: 8px; align-items: center; }
   #panel.closed > :not(h1) { display: none; }
   #panel.closed { width: auto; }
-  #panel.closed h1 { margin: 0; gap: 12px; }
+  #panel.closed h1 { margin: 0; }
+  #panel h1 button {
+    width: 22px; height: 22px; padding: 0; border: 1px solid #ccc; border-radius: 4px;
+    background: #fff; font-size: 16px; line-height: 1; cursor: pointer;
+  }
+  #panel h1 button:hover { background: #f0f0f0; }
   fieldset { border: 1px solid #e3e3e3; border-left: 4px solid var(--c); border-radius: 6px; margin: 0 0 10px; padding: 6px 10px 8px; }
   legend { padding: 0 4px; font-weight: 600; }
   fieldset.off .row { opacity: .4; pointer-events: none; }
@@ -96,6 +101,7 @@ document.body.appendChild(renderer.domElement);
 // the same numbers give the same spacing on screen.
 const scene = new THREE.Scene();
 const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, -1, 1);
+const photoCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, -1, 1); // frames the photo exactly, for export
 const rad = THREE.MathUtils.degToRad;
 const UNIT = 1 / (Math.tan(rad(20)) * 3.6);
 
@@ -245,7 +251,7 @@ plane.visible = false; // until a photo is loaded
 scene.add(plane);
 
 // ---- Photo analysis: brightness, smoothed for tone, and a difference of two blurs for edges ----
-let photo = null; // { w, h, lum }
+let photo = null; // { w, h, lum, width, height, name }: analysis size, then the original's
 
 // Gaussian blur approximated by three box blurs, so the cost does not grow with sigma.
 function boxPass(src, dst, lines, len, lineStride, step, r) {
@@ -296,7 +302,7 @@ function analyse() {
   dirty = true;
 }
 
-async function loadPhoto(src) {
+async function loadPhoto(src, name) {
   const img = new Image();
   img.src = src;
   await img.decode();
@@ -309,24 +315,28 @@ async function loadPhoto(src) {
   const px = ctx.getImageData(0, 0, w, h).data;
   const lum = new Float32Array(w * h);
   for (let i = 0; i < lum.length; i++) lum[i] = (0.2126 * px[i * 4] + 0.7152 * px[i * 4 + 1] + 0.0722 * px[i * 4 + 2]) / 255;
-  photo = { w, h, lum };
+  photo = { w, h, lum, width: img.naturalWidth, height: img.naturalHeight, name: name.replace(/\.[^.]*$/, '') };
   const tex = new THREE.CanvasTexture(c);
   tex.minFilter = THREE.LinearFilter;
   tex.generateMipmaps = false;
   uniforms.uPhoto.value?.dispose();
   uniforms.uPhoto.value = tex;
   plane.scale.x = w / h;
+  Object.assign(photoCamera, { left: -plane.scale.x, right: plane.scale.x });
+  photoCamera.updateProjectionMatrix();
   analyse();
   userZoom = 1;
   camera.position.set(0, 0, 0);
   fitView();
 }
 
-// Pixel-sized settings scale with zoom, so zooming acts like moving the paper closer.
+// Pixel-sized settings scale with zoom, so zooming acts like moving the paper closer. An export passes
+// its own zoom: the photo's height in the export over the view's height.
 let userZoom = 1, fitZoom = 1, dirty = true;
-function applySettings() {
+function applySettings(zoom) {
   camera.zoom = userZoom * fitZoom;
   camera.updateProjectionMatrix();
+  zoom ??= camera.zoom;
   const size = renderer.getDrawingBufferSize(new THREE.Vector2());
   const pxPerUnit = size.y / 2; // device pixels per unit at zoom 1
   let bare = 1;
@@ -334,17 +344,17 @@ function applySettings() {
     uniforms.uOn.value[i] = g.on ? 1 : 0;
     uniforms.uDir.value[i].set(Math.cos(rad(g.direction)), Math.sin(rad(g.direction)));
     uniforms.uDensity.value[i] = g.density / UNIT;
-    uniforms.uFade.value[i] = g.fade * camera.zoom;
+    uniforms.uFade.value[i] = g.fade * zoom;
     if (g.on) bare *= 1 - Math.min(S.lineWidth * g.density / UNIT / pxPerUnit, 1);
   });
-  uniforms.uLineWidth.value = S.lineWidth * camera.zoom;
+  uniforms.uLineWidth.value = S.lineWidth * zoom;
   uniforms.uWidthByLight.value = S.widthByLight;
   uniforms.uColorCode.value = S.colorCode;
   uniforms.uNoise.value = S.noise;
   uniforms.uBlack.value = S.black < 1 ? S.black * (1 - bare) : 1;
   uniforms.uFeather.value = S.feather;
   uniforms.uFeatherEdge.value = S.black * (1 - bare);
-  uniforms.uDot.value = S.dot * camera.zoom;
+  uniforms.uDot.value = S.dot * zoom;
   uniforms.uStippleFreq.value = pxPerUnit / (1.6 * S.dot);
   uniforms.uUnderlay.value = S.underlay;
   uniforms.uLevels.value.set(S.blackPoint, S.whitePoint, S.gamma);
@@ -439,9 +449,16 @@ function minimizeMoire(info) {
 
 const fileInput = el('input', document.body, { type: 'file', accept: 'image/*', hidden: true });
 {
-  const title = el('h1', panel, { textContent: 'Projected hatching' });
-  const toggle = el('button', title, { type: 'button', textContent: 'Hide' });
-  toggle.addEventListener('click', () => { toggle.textContent = panel.classList.toggle('closed') ? 'Settings' : 'Hide'; });
+  const title = el('h1', panel);
+  const toggle = el('button', title, { type: 'button' });
+  title.append('Crosshatcher');
+  const setOpen = open => {
+    panel.classList.toggle('closed', !open);
+    Object.assign(toggle, { textContent: open ? '−' : '+', title: open ? 'Collapse settings' : 'Expand settings' });
+    toggle.setAttribute('aria-expanded', open);
+  };
+  toggle.addEventListener('click', () => setOpen(panel.classList.contains('closed')));
+  setOpen(true);
   S.grids.forEach((g, i) => {
     const fs = el('fieldset', panel);
     fs.style.setProperty('--c', GRID_COLORS[i]);
@@ -490,7 +507,10 @@ const fileInput = el('input', document.body, { type: 'file', accept: 'image/*', 
   const reset = el('button', buttons, { type: 'button', textContent: 'Reset' });
   buttons.append(' ');
   const svg = el('button', buttons, { type: 'button', textContent: 'Save SVG' });
-  svg.addEventListener('click', () => { if (photo) saveSvgFile(captureLayers, svg); });
+  svg.addEventListener('click', () => { if (photo) saveFile(svg, 'svg', () => new Blob([buildSvg(captureLayers())], { type: 'image/svg+xml' })); });
+  buttons.append(' ');
+  const png = el('button', buttons, { type: 'button', textContent: 'Save PNG' });
+  png.addEventListener('click', () => { if (photo) saveFile(png, 'png', capturePng); });
   const note = el('div', panel, { className: 'hint' });
   save.addEventListener('click', () => {
     try {
@@ -521,7 +541,7 @@ async function openFile(file) {
   if (!file.type.startsWith('image/')) { showDrop(`${file.name} is not an image.`); return; }
   const url = URL.createObjectURL(file);
   try {
-    await loadPhoto(url);
+    await loadPhoto(url, file.name);
     plane.visible = true;
     drop.hidden = true;
     openButton.hidden = false;
@@ -544,11 +564,11 @@ addEventListener('drop', e => {
   openFile(e.dataTransfer.files[0]);
 });
 
-function render(target = null, { paper = PAPER } = {}) {
+function render(target = null, { paper = PAPER, view = camera } = {}) {
   renderer.setRenderTarget(target);
   // Offscreen targets skip the display conversion, so the paper is set as a raw value there.
   renderer.setClearColor(target ? new THREE.Color().setRGB((paper >> 16 & 255) / 255, (paper >> 8 & 255) / 255, (paper & 255) / 255, THREE.LinearSRGBColorSpace) : paper, 1);
-  renderer.render(scene, camera);
+  renderer.render(scene, view);
   renderer.setRenderTarget(null);
 }
 
@@ -668,64 +688,89 @@ function traceInk(rgba, w, h, scale) {
   return out.join('');
 }
 
-function pixelsToPng(rgba, w, h) {
+function pixelsToCanvas(rgba, w, h) {
   const canvas = Object.assign(document.createElement('canvas'), { width: w, height: h });
   const data = new Uint8ClampedArray(w * h * 4);
   for (let y = 0; y < h; y++) data.set(rgba.subarray((h - 1 - y) * w * 4, (h - y) * w * 4), y * w * 4);
   canvas.getContext('2d').putImageData(new ImageData(data, w, h), 0, 0);
-  return canvas.toDataURL('image/png');
+  return canvas;
 }
 
-function buildSvg({ w, h, ratio, ink, color }) {
-  const cw = Math.round(w / ratio * 100) / 100, ch = Math.round(h / ratio * 100) / 100;
+// Sized to the original photo, whatever resolution the ink was traced at.
+function buildSvg({ w, h, ink, color }) {
+  const cw = photo.width, ch = photo.height, ratio = h / ch;
   return `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${cw}" height="${ch}" viewBox="0 0 ${cw} ${ch}">`
     + `<rect width="${cw}" height="${ch}" fill="#fafafa"/>`
-    + (color ? `<image width="${cw}" height="${ch}" xlink:href="${pixelsToPng(color, w, h)}"/>` : '')
+    + (color ? `<image width="${cw}" height="${ch}" xlink:href="${pixelsToCanvas(color, w, h).toDataURL('image/png')}"/>` : '')
     + `<path fill="#111" fill-rule="evenodd" d="${traceInk(ink, w, h, ratio)}"/></svg>`;
 }
 
-function saveSvgFile(capture, button) {
+function saveFile(button, extension, makeBlob) {
   const label = button.textContent;
   button.disabled = true; button.textContent = 'Saving…';
-  setTimeout(() => {
+  setTimeout(async () => {
     try {
-      const url = URL.createObjectURL(new Blob([buildSvg(capture())], { type: 'image/svg+xml' }));
-      Object.assign(document.createElement('a'), { href: url, download: 'crosshatch.svg' }).click();
+      const url = URL.createObjectURL(await makeBlob());
+      Object.assign(document.createElement('a'), { href: url, download: `${photo.name}-crosshatch.${extension}` }).click();
       setTimeout(() => URL.revokeObjectURL(url), 10000);
     } finally { button.disabled = false; button.textContent = label; }
   }, 30);
 }
 
-// Draws the view twice offscreen: ink only on white, then the photo underneath with no ink.
-function captureLayers() {
-  const size = renderer.getDrawingBufferSize(new THREE.Vector2());
-  const w = size.x, h = size.y;
-  const target = new THREE.WebGLRenderTarget(w, h, { samples: 4 });
-  const read = () => {
-    const buf = new Uint8Array(w * h * 4);
-    renderer.readRenderTargetPixels(target, 0, 0, w, h, buf);
-    return buf;
-  };
-  let ink, color = null;
+// Renders the photo edge to edge into a w × h image, with pixel-sized settings scaled so the
+// hatching sits on the photo as it does in the view. The plane fills the target, so no multisampling.
+function offscreen(w, h, passes) {
+  const target = new THREE.WebGLRenderTarget(w, h);
   try {
+    applySettings(h / renderer.getDrawingBufferSize(new THREE.Vector2()).y);
+    return passes(paper => {
+      render(target, { paper, view: photoCamera });
+      const buf = new Uint8Array(w * h * 4);
+      renderer.readRenderTargetPixels(target, 0, 0, w, h, buf);
+      return buf;
+    });
+  } finally {
+    target.dispose();
+    applySettings();
+  }
+}
+
+// The original photo's size, times the smallest whole number that makes it at least as tall as the
+// view: the hatching has a fixed number of lines across the photo, which blur into grey with fewer
+// pixels. Shrunk only if the GPU cannot render that large.
+function exportSize() {
+  const gl = renderer.getContext();
+  const view = renderer.getDrawingBufferSize(new THREE.Vector2()).y;
+  const k = Math.max(1, Math.ceil(view / photo.height));
+  const s = Math.min(k, gl.getParameter(gl.MAX_RENDERBUFFER_SIZE) / Math.max(photo.width, photo.height));
+  return [Math.round(photo.width * s), Math.round(photo.height * s)];
+}
+
+function capturePng() {
+  const [w, h] = exportSize();
+  const pixels = offscreen(w, h, draw => draw());
+  return new Promise(resolve => pixelsToCanvas(pixels, w, h).toBlob(resolve, 'image/png'));
+}
+
+// Traced at the view's resolution, ink only on white, then the photo underneath with no ink.
+function captureLayers() {
+  const h = renderer.getDrawingBufferSize(new THREE.Vector2()).y;
+  const w = Math.round(h * photo.width / photo.height);
+  return offscreen(w, h, draw => {
     uniforms.uUnderlay.value = 0;
     uniforms.uColorCode.value = false;
-    render(target, { paper: 0xffffff });
-    ink = read();
+    const ink = draw(0xffffff);
+    let color = null;
     if (S.underlay > 0) {
       uniforms.uUnderlay.value = S.underlay;
       uniforms.uOn.value.fill(0);
       uniforms.uFeather.value = 0;
       uniforms.uBlack.value = 1;
       uniforms.uEdge.value = 0;
-      render(target);
-      color = read();
+      color = draw();
     }
-  } finally {
-    target.dispose();
-    applySettings();
-  }
-  return { w, h, ratio: renderer.getPixelRatio(), ink, color };
+    return { w, h, ink, color };
+  });
 }
 
 renderer.setAnimationLoop(() => {
